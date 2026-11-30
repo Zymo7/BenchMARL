@@ -7,6 +7,14 @@ max_steps: 800
 n_static_obstacles: 3
 obstacle_radius: 0.15
 obstacle_sense_range: 0.6
+# Observation layout for the obstacles:
+#   "nearest"   - only the closest obstacle (9-dim observation)
+#   "nearest_k" - the k closest obstacles, one slot each, stable distance
+#                 ordering (6 + 3*k dims)
+obs_mode: "nearest"
+nearest_k: 3
+# Distance margin (world units) before two obstacles swap slots.
+slot_swap_margin: 0.10
 
 # World spawning area
 world_spawning_x: 1.0
@@ -15,7 +23,14 @@ world_spawning_y: 1.0
 # Reward configuration
 shared_rew: False
 final_reward: 0.01
+# "per_step" pays final_reward on every step on the goal (original behaviour);
+# "one_time" pays it exactly once on the arrival step.
+goal_bonus_mode: "per_step"
 agent_collision_penalty: -1.0
+# Continuous proximity penalty (0 disables): ramps linearly from 0 at
+# obstacle_safety_distance surface clearance to the full penalty at contact.
+obstacle_proximity_penalty: 0.0
+obstacle_safety_distance: 0.3
 
 # Agent geometry
 agent_radius: 0.10

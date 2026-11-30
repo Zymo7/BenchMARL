@@ -1,0 +1,99 @@
+"""Plot side-by-side training curves for the ENN / ENN(alpha=0) / GRU runs.
+
+Usage:
+    python examples/compare_enn_variants.py \
+        --run enn:<path> --run enn_a0:<path> --run gru:<path> [-o out.png]
+
+Each run path is the experiment folder (the one holding ``scalars/``).
+"""
+import argparse
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+PANELS = [
+    ("eval_reward_episode_reward_mean", "eval return"),
+    ("eval_reward_episode_len_mean", "eval episode length (steps)"),
+    ("collection_agents_info_agent_collision_rew", "collision reward / step"),
+    ("collection_agents_info_pos_rew", "distance reward / step"),
+    ("train_agents_explained_variance", "critic explained variance"),
+    ("train_agents_entropy", "policy entropy"),
+    ("train_agents_kl_approx", "approx KL"),
+    ("collection_reward_episode_reward_mean", "collection return"),
+]
+
+
+def load(run_dir, name):
+    """Return (steps, values) for one scalar file."""
+    run_dir = Path(run_dir)
+    inner = run_dir
+    for cand in run_dir.iterdir():
+        if cand.is_dir() and (cand / "scalars").is_dir():
+            inner = cand
+            break
+    f = inner / "scalars" / f"{name}.csv"
+    if not f.exists():
+        return None, None
+    a = np.loadtxt(f, delimiter=",", ndmin=2)
+    return a[:, 0], a[:, 1]
+
+
+def smooth(y, k=9):
+    if len(y) < k:
+        return y
+    return np.convolve(y, np.ones(k) / k, mode="valid")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--run", action="append", required=True,
+                   help="label:path")
+    p.add_argument("-o", "--output", default="enn_comparison.png")
+    args = p.parse_args()
+
+    runs = []
+    for r in args.run:
+        label, path = r.split(":", 1)
+        runs.append((label, path))
+
+    fig, axes = plt.subplots(2, 4, figsize=(19, 8))
+    colors = {"enn": "#1f77b4", "enn_a0": "#ff7f0e", "gru": "#2ca02c"}
+    for ax, (name, title) in zip(axes.ravel(), PANELS):
+        for label, path in runs:
+            steps, vals = load(path, name)
+            if vals is None:
+                continue
+            c = colors.get(label)
+            ax.plot(steps, vals, alpha=0.25, color=c, lw=1)
+            s = smooth(vals)
+            ax.plot(steps[len(steps) - len(s):], s, color=c, lw=1.8, label=label)
+        ax.set_title(title, fontsize=10)
+        ax.grid(alpha=0.25)
+        ax.set_xlabel("iteration")
+    axes.ravel()[0].legend(fontsize=9)
+    fig.suptitle(
+        "ENN vs ENN(alpha=0) vs GRU - IPPO on navigation_obs_avoidance\n"
+        "(300k frames/batch, collision penalty -0.1, lr 3e-4, actor 32, critic 64)",
+        fontsize=11,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(args.output, dpi=110)
+    print(f"saved {args.output}")
+
+    # Also emit the numbers behind the curves.
+    print("\nfinal-20-iteration means:")
+    for label, path in runs:
+        row = []
+        for name, _ in PANELS:
+            _, vals = load(path, name)
+            row.append(f"{name.split('_')[1][:9]}="
+                       f"{vals[-20:].mean():.4g}" if vals is not None else "n/a")
+        print(f"  {label:8s} " + "  ".join(row))
+
+
+if __name__ == "__main__":
+    main()

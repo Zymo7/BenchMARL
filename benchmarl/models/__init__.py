@@ -13,6 +13,7 @@ from .common import (
     SequenceModelConfig,
 )
 from .deepsets import Deepsets, DeepsetsConfig
+from .enn import EngramConfig, EngramModel
 from .gnn import Gnn, GnnConfig
 from .gru import Gru, GruConfig
 from .lstm import Lstm, LstmConfig
@@ -46,6 +47,8 @@ classes = [
     "GruConfig",
     "Lstm",
     "LstmConfig",
+    "EngramModel",
+    "EngramConfig",
 ]
 
 model_config_registry = {
@@ -60,4 +63,5 @@ model_config_registry = {
     "deepsets": DeepsetsConfig,
     "gru": GruConfig,
     "lstm": LstmConfig,
+    "enn": EngramConfig,
 }

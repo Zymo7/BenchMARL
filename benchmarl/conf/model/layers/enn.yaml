@@ -1,0 +1,19 @@
+
+name: enn
+
+hidden_size: 64
+memory_size: 16
+hebbian_lr: 0.05
+scale_factor: 0.5
+temperature: 1.5
+sparsity_strength: 0.1
+use_layer_norm: True
+trace_clip: 0.1
+hebbian_noise_std: 0.0
+
+mlp_num_cells: [64, 64]
+mlp_layer_class: torch.nn.Linear
+mlp_activation_class: torch.nn.Tanh
+mlp_activation_kwargs: null
+mlp_norm_class: null
+mlp_norm_kwargs: null
