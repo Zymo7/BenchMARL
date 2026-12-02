@@ -10,6 +10,9 @@ sparsity_strength: 0.1
 use_layer_norm: True
 trace_clip: 0.1
 hebbian_noise_std: 0.0
+# EMA coefficient of the low-pass-filtered recurrent hidden state.
+# 0 = standard ENN; 0.3-0.7 damps observation jitter (GRU-like).
+hidden_smoothing: 0.0
 
 mlp_num_cells: [64, 64]
 mlp_layer_class: torch.nn.Linear

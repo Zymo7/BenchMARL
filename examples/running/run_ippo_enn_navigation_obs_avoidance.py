@@ -91,6 +91,10 @@ def parse_args():
     p.add_argument("--temperature", type=float, default=1.5)
     p.add_argument("--sparsity-strength", type=float, default=0.1)
     p.add_argument("--trace-clip", type=float, default=0.1)
+    p.add_argument("--hidden-smoothing", type=float, default=0.0,
+                   help="EMA coefficient of the ENN's low-pass-filtered "
+                        "recurrent hidden state. 0 = standard ENN; 0.3-0.7 "
+                        "damps observation jitter like a GRU's gate.")
 
     # Critic
     p.add_argument("--critic-cells", type=int, nargs="*", default=[16, 16])
@@ -144,6 +148,7 @@ def make_actor_config(args):
             use_layer_norm=True,
             trace_clip=args.trace_clip,
             hebbian_noise_std=0.0,
+            hidden_smoothing=args.hidden_smoothing,
             **mlp,
         )
     return GruConfig(

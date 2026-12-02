@@ -69,6 +69,7 @@ class EngramCell(nn.Module):
         use_layer_norm: bool,
         trace_clip: float,
         hebbian_noise_std: float,
+        hidden_smoothing: float,
         device: DEVICE_TYPING,
     ):
         super().__init__()
@@ -79,6 +80,11 @@ class EngramCell(nn.Module):
         self.trace_clip = trace_clip
         self.hebbian_noise_std = hebbian_noise_std
         self.use_layer_norm = use_layer_norm
+        # EMA coefficient for the low-pass-filtered hidden state that feeds
+        # back into the cell. 0 disables smoothing (standard ENN); higher
+        # values (e.g. 0.3-0.7) low-pass the recurrent pathway the way a
+        # GRU's interpolation gate does, which damps observation jitter.
+        self.hidden_smoothing = hidden_smoothing
         # Same effective temperature as the reference implementation.
         self.effective_temperature = temperature / (1.0 + sparsity_strength * 10.0)
 
@@ -116,9 +122,14 @@ class EngramCell(nn.Module):
         read = torch.einsum("nk,nkd->nd", attention, effective_memory)
 
         combined = F.relu(self.hidden_integrator(torch.cat([z, read, h], dim=-1)))
-        h_new = F.relu(self.output_dense(combined))
+        h_raw = F.relu(self.output_dense(combined))
         if self.use_layer_norm:
-            h_new = self.layer_norm2(h_new)
+            h_raw = self.layer_norm2(h_raw)
+        # Low-pass filter the hidden state carried to the next step. The
+        # smoothing operates on the same scale as h (both post-norm when
+        # layer norm is on), so a single jump in the observation decays
+        # geometrically instead of persisting or vanishing abruptly.
+        h_new = (1.0 - self.hidden_smoothing) * h_raw + self.hidden_smoothing * h
 
         # Per-sample Hebbian write: no averaging across envs or agents.
         update = attention.unsqueeze(-1) * z.unsqueeze(-2)  # (N, K, D)
@@ -154,6 +165,10 @@ class EngramModel(Model):
         hebbian_noise_std (float): std of Gaussian noise on the Hebbian
             update (reference uses 0.001). Breaks rollout/replay equality
             when non-zero.
+        hidden_smoothing (float): EMA coefficient of the low-pass-filtered
+            recurrent hidden state. ``0`` is the standard ENN; ``0.3-0.7``
+            damps observation jitter the way a GRU's interpolation gate
+            does. Not part of the reference implementation.
     """
 
     def __init__(
@@ -167,6 +182,7 @@ class EngramModel(Model):
         use_layer_norm: bool,
         trace_clip: float,
         hebbian_noise_std: float,
+        hidden_smoothing: float = 0.0,
         **kwargs,
     ):
         super().__init__(
@@ -206,6 +222,7 @@ class EngramModel(Model):
             use_layer_norm=use_layer_norm,
             trace_clip=trace_clip,
             hebbian_noise_std=hebbian_noise_std,
+            hidden_smoothing=hidden_smoothing,
             device=self.device,
         )
 
@@ -328,6 +345,7 @@ class EngramConfig(ModelConfig):
     mlp_activation_kwargs: Optional[dict] = None
     mlp_norm_class: Type[nn.Module] = None
     mlp_norm_kwargs: Optional[dict] = None
+    hidden_smoothing: float = 0.0
 
     @staticmethod
     def associated_class():

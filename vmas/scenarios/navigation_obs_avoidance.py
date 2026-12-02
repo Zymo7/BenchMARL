@@ -147,6 +147,9 @@ class Scenario(BaseScenario):
         self.goal_reached = torch.zeros(
             batch_dim, device=device, dtype=torch.bool
         )
+        # Sticky obstacle-slot assignment for "nearest_k" observations:
+        # entry s holds the obstacle index currently in slot s.
+        self._slot_ids = None
         world.add_agent(agent)
 
         ################
@@ -202,11 +205,17 @@ class Scenario(BaseScenario):
                 agent.state.pos - agent.goal.state.pos, dim=-1
             )
             self.goal_reached[:] = False
+            # Obstacles were re-spawned, so the slot mapping is stale.
+            self._slot_ids = None
         else:
             agent.goal_dist[env_index] = torch.linalg.vector_norm(
                 agent.state.pos[env_index] - agent.goal.state.pos[env_index]
             )
             self.goal_reached[env_index] = False
+            if self._slot_ids is not None:
+                # That environment's obstacles were re-spawned, so its slot
+                # mapping is stale; mark the row for re-seeding.
+                self._slot_ids[env_index] = -torch.ones_like(self._slot_ids[env_index])
 
     def reward(self, agent: Agent):
         is_first = agent == self.world.agents[0]
@@ -312,26 +321,15 @@ class Scenario(BaseScenario):
             )                                            # (B, 9)
 
         # "nearest_k": the k closest obstacles, each in its own slot.
-        # The slot assignment is made *sticky* across steps. A plain
-        # argsort reorders near-equidistant obstacles every step, which
-        # turns a tiny real movement into a full slot exchange (jumps of
-        # ~2 world units). Instead, obstacle i may only take a slot ahead
-        # of j when it is closer than j by ``slot_swap_margin``. The
-        # cumulative rank below implements that: it counts, for every
-        # obstacle, how many others it beats by more than the margin.
+        #
+        # The assignment is *sticky*: an obstacle keeps its slot unless a
+        # clearly closer one (closer by more than ``slot_swap_margin``)
+        # displaces it. Re-deriving the order from scratch every step would
+        # shift every slot behind a single reordering, so a slot could jump
+        # to a completely different obstacle even though nothing about that
+        # obstacle changed.
         k = min(self.nearest_k, dist.shape[1])
-        margin = self.slot_swap_margin
-        diff_d = dist.unsqueeze(2) - dist.unsqueeze(1)        # (B, N, N)
-        closer = (diff_d < -margin).float()                   # i closer than j by margin
-        rank = closer.sum(dim=-1)                             # (B, N)
-        # Obstacles inside a margin-tie share a rank; order the tie by the
-        # previous step's slot so their positions do not churn. ``sort_key``
-        # is the rank, which is what actually decides the ordering; the
-        # index is added only as a tiny tie-break (never enough to cross a
-        # real rank boundary).
-        idx = torch.arange(dist.shape[1], device=dist.device).float()
-        sort_key = rank * dist.shape[1] + idx
-        order = torch.argsort(sort_key, dim=-1)[..., :k]   # (B, k)
+        order = self._assign_slots(dist, k)               # (B, k)
         gathered_diff = torch.gather(
             diff, 1, order[..., None].expand(-1, -1, 2)
         )                                                # (B, k, 2)
@@ -359,6 +357,64 @@ class Scenario(BaseScenario):
             ],
             dim=-1,
         )                                                # (B, 6 + 3k)
+
+    def _assign_slots(self, dist, k):
+        """Sticky slot assignment: obstacle index per slot.
+
+        ``dist`` is (B, N) centre distances. The assignment is kept between
+        steps in ``self._slot_ids`` (B, N), where entry s is the obstacle
+        index currently held by slot s (and entries >= k are the spare
+        obstacles). Each step we try to keep every slot's obstacle, and only
+        move an obstacle into a slot when it is closer by more than
+        ``slot_swap_margin`` than the obstacle that slot holds. That keeps
+        the observation continuous: a slot changes only when the obstacle it
+        tracks is genuinely overtaken, and then it changes by that
+        obstacle's own (small) displacement.
+        """
+        B, N = dist.shape
+        if self._slot_ids is None or self._slot_ids.shape != (B, N):
+            # First call (or a full reset): seed with a plain distance order.
+            self._slot_ids = torch.argsort(dist, dim=-1, stable=True).to(torch.long).clone()
+            return self._slot_ids[..., :k].clone()
+
+        slot_ids = self._slot_ids                              # (B, N)
+        # Environments that were reset have an invalid mapping (-1); reseed
+        # them with a fresh distance order.
+        stale = slot_ids.min(dim=-1).values < 0
+        if stale.any():
+            fresh = torch.argsort(dist, dim=-1, stable=True)
+            slot_ids = torch.where(stale.unsqueeze(1), fresh, slot_ids)
+        margin = self.slot_swap_margin
+        # Keep a permutation at all times: each obstacle appears in exactly
+        # one slot. A greedy pick that allows duplicates would let one
+        # obstacle occupy several slots and another disappear entirely.
+        #
+        # Move an obstacle forward only when it is closer by more than the
+        # margin than the obstacle directly ahead of it, and swap the two.
+        # Swapping adjacent entries keeps the result a permutation and makes
+        # each change a local one-step move (after sorting, the displaced
+        # obstacle takes the other's slot).
+        d = torch.gather(dist, 1, slot_ids)                      # (B, N) per-slot distance
+        for _ in range(N):  # bounded number of bubble passes
+            swapped = False
+            for s in range(N - 1):
+                ahead = d[:, s]
+                behind = d[:, s + 1]
+                move_up = behind < ahead - margin
+                if not bool(move_up.any()):
+                    continue
+                swapped = True
+                ids_s = slot_ids[:, s].clone()
+                ids_n = slot_ids[:, s + 1].clone()
+                slot_ids[:, s] = torch.where(move_up, ids_n, ids_s)
+                slot_ids[:, s + 1] = torch.where(move_up, ids_s, ids_n)
+                d_s, d_n = d[:, s].clone(), d[:, s + 1].clone()
+                d[:, s] = torch.where(move_up, d_n, d_s)
+                d[:, s + 1] = torch.where(move_up, d_s, d_n)
+            if not swapped:
+                break
+        self._slot_ids = slot_ids
+        return slot_ids[..., :k].clone()
 
     def _empty_obstacle_obs(self, like):
         """Zero-filled obstacle part of the observation, shaped like ``like``."""
