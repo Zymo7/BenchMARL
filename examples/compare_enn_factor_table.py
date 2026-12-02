@@ -25,6 +25,17 @@ T = 200
 GOAL_R = 0.10
 
 
+def find_scalars_dir(run_dir):
+    """Locate the inner scalars/ dir of a run.
+
+    The inner directory keeps the name the run had when it was created, so it
+    does not match the (possibly renamed) outer folder. Glob instead.
+    """
+    for cand in sorted(glob.glob(os.path.join(run_dir, "*", "scalars"))):
+        return cand
+    return None
+
+
 def read_hparams(run_dir):
     """Pull the factor settings out of the hparams dump."""
     inner = None
@@ -49,7 +60,7 @@ def read_hparams(run_dir):
     return out
 
 
-def diagnose(ckpt):
+def diagnose(ckpt, run_dir):
     exp = Experiment.reload_from_file(ckpt, experiment_patch={
         "loggers": [], "evaluation": False, "create_json": False,
         "render": False, "evaluation_episodes": N})
@@ -76,16 +87,17 @@ def diagnose(ckpt):
         t2 = exp.policy(t2)
     scale = t2["agents", "scale"].mean().item()
     kl = ent = None
-    scalars = os.path.join(exp.folder_name, exp.name, "scalars")
-    for nm, key in [("train_agents_kl_approx", "kl"), ("train_agents_entropy", "ent")]:
-        f = os.path.join(scalars, f"{nm}.csv")
-        if os.path.exists(f):
-            a = np.loadtxt(f, delimiter=",", ndmin=2)
-            v = a[-20:, 1].mean()
-            if key == "kl":
-                kl = v
-            else:
-                ent = v
+    scalars = find_scalars_dir(run_dir)
+    if scalars:
+        for nm, key in [("train_agents_kl_approx", "kl"), ("train_agents_entropy", "ent")]:
+            f = os.path.join(scalars, f"{nm}.csv")
+            if os.path.exists(f):
+                a = np.loadtxt(f, delimiter=",", ndmin=2)
+                v = a[-20:, 1].mean()
+                if key == "kl":
+                    kl = v
+                else:
+                    ent = v
     return dict(
         obs_dim=o.shape[-1],
         reach=reached.float().mean().item(),
@@ -98,6 +110,14 @@ def diagnose(ckpt):
         dither=dither[dg < 0.30].float().mean().item(),
         scale=scale, kl=kl, ent=ent,
     )
+
+
+def short_label(folder):
+    """Strip the constant prefix so the informative suffix is visible."""
+    b = os.path.basename(folder)
+    b = re.sub(r"^ippo_navigation_obs_avoidance_(engrammodel|grumodel)__", "", b)
+    b = re.sub(r"_[0-9a-f]{8}_", " ", b)
+    return b.replace("ippo_navigation_obs_avoidance_", "")
 
 
 def main():
@@ -117,9 +137,9 @@ def main():
                         key=lambda x: int(re.findall(r"(\d+)", os.path.basename(x))[-1]))
             if not ck:
                 continue
-            runs.append((os.path.basename(d), ck[-1]))
+            runs.append((short_label(d), ck[-1]))
 
-    hdr = (f"{'run':<46}{'obs':>5}{'pen':>9}{'lr':>8}{'act':>5}"
+    hdr = (f"{'run':<52}{'obs':>5}{'pen':>9}{'lr':>8}{'act':>5}"
            f"{'reach':>7}{'ret':>7}{'coll':>6}{'surf':>7}{'near':>6}"
            f"{'len':>5}{'dither':>7}{'scale':>7}{'KL':>7}{'ent':>7}")
     print(hdr)
@@ -128,13 +148,18 @@ def main():
         run_dir = os.path.dirname(os.path.dirname(ckpt))
         hp = read_hparams(run_dir)
         try:
-            d = diagnose(ckpt)
+            d = diagnose(ckpt, run_dir)
         except Exception as e:
-            print(f"{label:<46} ERROR {type(e).__name__}: {str(e)[:40]}")
+            print(f"{label[:51]:<52} ERROR {type(e).__name__}: {str(e)[:40]}")
             continue
         actor = "GRU" if "gru" in os.path.basename(run_dir) else "ENN"
         pen = f"{hp.get('agent_collision_penalty','?')}/{hp.get('obstacle_proximity_penalty','?')}"
-        print(f"{label[:45]:<46}{hp.get('obs_mode','?'):>5}{pen:>9}"
+        # obs_mode is missing from the hparams of runs started before the
+        # option existed; infer it from the observation width.
+        obs = hp.get("obs_mode")
+        if not obs or obs == "?":
+            obs = {9: "near", 15: "nk"}.get(d["obs_dim"], str(d["obs_dim"]))
+        print(f"{label[:51]:<52}{obs:>5}{pen:>9}"
               f"{hp.get('lr','?'):>8}{actor:>5}"
               f"{d['reach']:>7.3f}{d['ret']:>7.2f}{d['coll']:>6.2f}"
               f"{d['min_surf']:>7.3f}{d['near_surf']:>6.1f}{d['len']:>5.0f}"

@@ -19,11 +19,13 @@ PANELS = [
     ("eval_reward_episode_reward_mean", "eval return"),
     ("eval_reward_episode_len_mean", "eval episode length (steps)"),
     ("collection_agents_info_agent_collision_rew", "collision reward / step"),
+    ("collection_agents_info_obstacle_proximity_rew", "obstacle proximity reward / step"),
     ("collection_agents_info_pos_rew", "distance reward / step"),
     ("train_agents_explained_variance", "critic explained variance"),
     ("train_agents_entropy", "policy entropy"),
     ("train_agents_kl_approx", "approx KL"),
     ("collection_reward_episode_reward_mean", "collection return"),
+    ("eval_agents_reward_episode_reward_mean", "eval return (agent group)"),
 ]
 
 
@@ -60,8 +62,9 @@ def main():
         label, path = r.split(":", 1)
         runs.append((label, path))
 
-    fig, axes = plt.subplots(2, 4, figsize=(19, 8))
-    colors = {"enn": "#1f77b4", "enn_a0": "#ff7f0e", "gru": "#2ca02c"}
+    fig, axes = plt.subplots(2, 5, figsize=(23, 8))
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
+    colors = {label: palette[i % len(palette)] for i, (label, _) in enumerate(runs)}
     for ax, (name, title) in zip(axes.ravel(), PANELS):
         for label, path in runs:
             steps, vals = load(path, name)
@@ -76,8 +79,7 @@ def main():
         ax.set_xlabel("iteration")
     axes.ravel()[0].legend(fontsize=9)
     fig.suptitle(
-        "ENN vs ENN(alpha=0) vs GRU - IPPO on navigation_obs_avoidance\n"
-        "(300k frames/batch, collision penalty -0.1, lr 3e-4, actor 32, critic 64)",
+        "IPPO on navigation_obs_avoidance: " + " vs ".join(l for l, _ in runs),
         fontsize=11,
     )
     fig.tight_layout(rect=(0, 0, 1, 0.94))
