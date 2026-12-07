@@ -24,6 +24,7 @@ The CMA-ES HAN entry for this task is unchanged:
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,10 @@ from benchmarl.models import EngramConfig, GruConfig, MlpConfig
 
 
 def parse_args():
+    return build_parser().parse_args()
+
+
+def build_parser():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--actor", choices=["enn", "gru"], default="enn")
     p.add_argument("--seed", type=int, default=0)
@@ -46,11 +51,18 @@ def parse_args():
     p.add_argument("--obstacle-radius", type=float, default=0.15)
     p.add_argument("--agent-radius", type=float, default=0.10)
     p.add_argument("--obstacle-sense-range", type=float, default=0.6)
-    p.add_argument("--obs-mode", choices=["nearest", "nearest_k"], default="nearest",
+    p.add_argument("--obs-mode", choices=["nearest", "nearest_k", "lidar"],
+                   default="nearest",
                    help="'nearest': only the closest obstacle (9-dim obs, the "
                         "vector jumps when the closest one changes). "
                         "'nearest_k': the k closest obstacles in stable "
-                        "distance order (6+3k dims, no jumps).")
+                        "distance order (6+3k dims, no jumps). "
+                        "'lidar': 360-degree obstacle lidar (6+n_rays dims).")
+    p.add_argument("--n-lidar-rays", type=int, default=16,
+                   help="Lidar rays in --obs-mode lidar. 16 never misses a "
+                        "0.15-radius obstacle inside a 0.6 range.")
+    p.add_argument("--lidar-range", type=float, default=None,
+                   help="Lidar max range; defaults to --obstacle-sense-range.")
     p.add_argument("--slot-swap-margin", type=float, default=0.10,
                    help="Distance margin (world units) before two obstacles "
                         "swap slots in nearest_k mode.")
@@ -128,7 +140,7 @@ def parse_args():
     p.add_argument("--loggers", nargs="*", default=["csv"])
     p.add_argument("--save-folder", default=None,
                    help="Defaults to examples/outputs, next to this script.")
-    return p.parse_args()
+    return p
 
 
 def make_actor_config(args):
@@ -251,8 +263,9 @@ def export_from_checkpoint(args):
     experiment.close()
 
 
-def main():
-    args = parse_args()
+def main(args=None):
+    if args is None:
+        args = parse_args()
     if args.from_checkpoint is not None:
         export_from_checkpoint(args)
         return
@@ -266,6 +279,8 @@ def main():
         obs_mode=args.obs_mode,
         nearest_k=args.nearest_k,
         slot_swap_margin=args.slot_swap_margin,
+        n_lidar_rays=args.n_lidar_rays,
+        lidar_range=args.lidar_range,
         agent_collision_penalty=args.agent_collision_penalty,
         obstacle_proximity_penalty=args.obstacle_proximity_penalty,
         obstacle_safety_distance=args.obstacle_safety_distance,
@@ -318,7 +333,7 @@ def main():
         if ckpts:
             print("\nTraining stopped early; results/ and videos/ were not "
                   "written. Export them from the latest checkpoint with:\n"
-                  f"  python {Path(__file__).name} --from-checkpoint {ckpts[-1]}\n")
+                  f"  python {Path(sys.argv[0]).name} --from-checkpoint {ckpts[-1]}\n")
         raise
 
     save_results(experiment, args)

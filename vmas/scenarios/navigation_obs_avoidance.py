@@ -20,6 +20,10 @@ closest obstacles, each in its own slot (2-dim relative vector + 1-dim
 valid flag), ordered by distance with a stable sort. Total dimension is
 then ``6 + 3*k``.
 
+With ``obs_mode="lidar"`` the obstacle part is a 360-degree Lidar that
+only sees obstacles: ``n_lidar_rays`` values ``(range - d) / range`` in
+[0, 1] (0 = clear, 1 = touching). Total dimension is ``6 + n_lidar_rays``.
+
 Reward (matches VMAS ``navigation`` shaping + obstacle penalties that are
 exposed via ``info`` for downstream fitness functions to inspect):
     pos_shaping(t-1) - pos_shaping(t)   # per-step distance shaping
@@ -46,6 +50,7 @@ from torch import Tensor
 from vmas.simulator.core import Agent, Landmark, Sphere, World
 from vmas.simulator.dynamics.holonomic import Holonomic
 from vmas.simulator.scenario import BaseScenario
+from vmas.simulator.sensors import Lidar
 from vmas.simulator.utils import Color, ScenarioUtils, DRAG, LINEAR_FRICTION, ANGULAR_FRICTION
 
 if typing.TYPE_CHECKING:
@@ -71,11 +76,22 @@ class Scenario(BaseScenario):
         #   "nearest"    - only the single closest obstacle (original, 9-dim)
         #   "nearest_k"  - the k closest obstacles, one slot each, ordered by
         #                  distance with a stable sort (6 + 3*k dims)
+        #   "lidar"      - a 360-degree VMAS Lidar that only sees obstacles
+        #                  (6 + n_lidar_rays dims)
         self.obs_mode = kwargs.pop("obs_mode", "nearest")
-        if self.obs_mode not in ("nearest", "nearest_k"):
+        if self.obs_mode not in ("nearest", "nearest_k", "lidar"):
             raise ValueError(
-                f"obs_mode must be 'nearest' or 'nearest_k', got {self.obs_mode}"
+                f"obs_mode must be 'nearest', 'nearest_k' or 'lidar', "
+                f"got {self.obs_mode}"
             )
+        # Lidar settings (only used when obs_mode == "lidar"). With 16 rays
+        # an obstacle of radius 0.15 cannot fall between two rays anywhere
+        # inside a 0.6 range; 12 rays miss ~5% at the range edge, 8 rays ~37%.
+        self.n_lidar_rays = kwargs.pop("n_lidar_rays", 16)
+        lidar_range = kwargs.pop("lidar_range", None)
+        self.lidar_range = (
+            self.obstacle_sense_range if lidar_range is None else lidar_range
+        )
         self.nearest_k = kwargs.pop("nearest_k", 3)
         # Distance margin (world units) an obstacle must beat its neighbour by
         # before it is allowed to swap slots in "nearest_k" mode. Prevents
@@ -131,6 +147,21 @@ class Scenario(BaseScenario):
         ################
         # Add single holonomic agent
         ################
+        sensors = None
+        if self.obs_mode == "lidar":
+            # Only obstacles: the goal is not collidable, and cast_rays
+            # asserts that every entity it sees can collide with the agent.
+            sensors = [
+                Lidar(
+                    world,
+                    angle_start=0.0,
+                    angle_end=2 * torch.pi,
+                    n_rays=self.n_lidar_rays,
+                    max_range=self.lidar_range,
+                    entity_filter=lambda e: isinstance(e, Landmark)
+                    and e.name.startswith("obstacle_"),
+                )
+            ]
         agent = Agent(
             name="agent_0",
             collide=True,
@@ -140,6 +171,7 @@ class Scenario(BaseScenario):
             u_range=[1, 1],
             u_multiplier=[1, 1],
             dynamics=Holonomic(),
+            sensors=sensors,
         )
         agent.pos_rew = torch.zeros(batch_dim, device=device)
         agent.agent_collision_rew = torch.zeros(batch_dim, device=device)
@@ -288,6 +320,17 @@ class Scenario(BaseScenario):
                 [pos, vel, goal_rel, self._empty_obstacle_obs(pos)], dim=-1
             )
 
+        if self.obs_mode == "lidar":
+            # Ray i points at world angle 2*pi*i/n (a holonomic agent never
+            # rotates). measure() is the surface distance, max_range on a
+            # miss; invert it so 0 = clear and 1 = touching. The value rises
+            # continuously from 0 as an obstacle enters the range.
+            dists = agent.sensors[0].measure()           # (B, n_rays)
+            lidar = (self.lidar_range - dists) / self.lidar_range
+            return torch.cat(
+                [pos, vel, goal_rel, lidar.clamp(0, 1)], dim=-1
+            )                                            # (B, 6 + n_rays)
+
         obs_pos = torch.stack(
             [o.state.pos for o in self.obstacles], dim=1
         )                                                # (B, N, 2)
@@ -420,6 +463,8 @@ class Scenario(BaseScenario):
         """Zero-filled obstacle part of the observation, shaped like ``like``."""
         if self.obs_mode == "nearest":
             n = 3
+        elif self.obs_mode == "lidar":
+            n = self.n_lidar_rays
         else:
             k = min(self.nearest_k, max(self.n_static_obstacles, 0))
             n = 3 * k

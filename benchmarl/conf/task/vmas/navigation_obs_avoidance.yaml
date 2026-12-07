@@ -11,10 +11,15 @@ obstacle_sense_range: 0.6
 #   "nearest"   - only the closest obstacle (9-dim observation)
 #   "nearest_k" - the k closest obstacles, one slot each, stable distance
 #                 ordering (6 + 3*k dims)
+#   "lidar"     - 360-degree lidar that only sees obstacles
+#                 (6 + n_lidar_rays dims)
 obs_mode: "nearest"
 nearest_k: 3
 # Distance margin (world units) before two obstacles swap slots.
 slot_swap_margin: 0.10
+# Lidar settings ("lidar" mode only). lidar_range null = obstacle_sense_range.
+n_lidar_rays: 16
+lidar_range: null
 
 # World spawning area
 world_spawning_x: 1.0

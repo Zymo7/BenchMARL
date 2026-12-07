@@ -63,7 +63,10 @@ def read_hparams(run_dir):
 def diagnose(ckpt, run_dir):
     exp = Experiment.reload_from_file(ckpt, experiment_patch={
         "loggers": [], "evaluation": False, "create_json": False,
-        "render": False, "evaluation_episodes": N})
+        "render": False, "evaluation_episodes": N,
+        # Runs trained with --device cuda: evaluate on CPU like the rest.
+        "sampling_device": "cpu", "train_device": "cpu",
+        "buffer_device": "cpu", "restore_map_location": "cpu"})
     env = exp.test_env
     scen = env.scenario
     with torch.no_grad(), set_exploration_type(ExplorationType.DETERMINISTIC):
@@ -115,7 +118,7 @@ def diagnose(ckpt, run_dir):
 def short_label(folder):
     """Strip the constant prefix so the informative suffix is visible."""
     b = os.path.basename(folder)
-    b = re.sub(r"^ippo_navigation_obs_avoidance_(engrammodel|grumodel)__", "", b)
+    b = re.sub(r"^ippo_navigation_obs_avoidance_(engrammodel|grumodel|gru)__", "", b)
     b = re.sub(r"_[0-9a-f]{8}_", " ", b)
     return b.replace("ippo_navigation_obs_avoidance_", "")
 
@@ -158,7 +161,7 @@ def main():
         # option existed; infer it from the observation width.
         obs = hp.get("obs_mode")
         if not obs or obs == "?":
-            obs = {9: "near", 15: "nk"}.get(d["obs_dim"], str(d["obs_dim"]))
+            obs = {9: "near", 15: "nk", 22: "lid16"}.get(d["obs_dim"], str(d["obs_dim"]))
         print(f"{label[:51]:<52}{obs:>5}{pen:>9}"
               f"{hp.get('lr','?'):>8}{actor:>5}"
               f"{d['reach']:>7.3f}{d['ret']:>7.2f}{d['coll']:>6.2f}"

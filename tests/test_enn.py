@@ -211,3 +211,29 @@ def test_ippo_collected_logprob_matches_replay(tmp_path):
             dist = policy.get_dist(seg)
             replayed = dist.log_prob(seg["agents", "action"])
         torch.testing.assert_close(replayed, stored, rtol=1e-4, atol=1e-4)
+
+
+def test_navigation_lidar_obs():
+    """Lidar mode: 6 + n_rays dims, values in [0, 1], and an obstacle placed
+    straight ahead on +x lights up ray 0 with the expected clearance."""
+    from vmas import make_env
+
+    env = make_env("navigation_obs_avoidance", num_envs=2, device="cpu",
+                   seed=0, obs_mode="lidar", n_lidar_rays=16)
+    obs = env.reset()[0]
+    assert obs.shape == (2, 22)
+    lidar = obs[:, 6:]
+    assert lidar.min() >= 0 and lidar.max() <= 1
+
+    scen = env.scenario
+    agent = env.world.agents[0]
+    agent.set_pos(torch.zeros(2, 2), batch_index=None)
+    scen.obstacles[0].set_pos(torch.tensor([[0.4, 0.0]] * 2), batch_index=None)
+    for o in scen.obstacles[1:]:
+        o.set_pos(torch.tensor([[5.0, 5.0]] * 2), batch_index=None)
+    lidar = scen.observation(agent)[:, 6:]
+    # Surface clearance on ray 0 is 0.4 - 0.15 = 0.25 -> (0.6 - 0.25)/0.6.
+    torch.testing.assert_close(lidar[:, 0], torch.full((2,), 0.35 / 0.6),
+                               rtol=0, atol=1e-4)
+    # Ray 8 points the other way and sees nothing.
+    assert (lidar[:, 8] == 0).all()
