@@ -1,18 +1,14 @@
-"""Unified comparison across all ENN/GRU runs in examples/outputs.
+"""Compare navigation policies on matched, seeded first-episode rollouts.
 
-Prints one row per run with the factors that were varied (actor, obs mode,
-penalty strength, learning rate) plus the measured behaviour, so the effect
-of each factor can be read off directly.
-
-Usage:
-    python examples/compare_enn_factor_table.py            # auto-discover runs
-    python examples/compare_enn_factor_table.py <label:path> ...
+Pass label:checkpoint or label:experiment-folder. With --validation-seed,
+an experiment folder is evaluated on validation maps to select a checkpoint
+before reporting its results on an independent set of test maps.
 """
+
 import argparse
-import glob
-import os
-import re
-import sys
+import json
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -20,155 +16,257 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 
 from benchmarl.experiment import Experiment
 
-N = 300
-T = 200
-GOAL_R = 0.10
+
+def mean_or_none(values):
+    return values.float().mean().item() if values.numel() else None
 
 
-def find_scalars_dir(run_dir):
-    """Locate the inner scalars/ dir of a run.
-
-    The inner directory keeps the name the run had when it was created, so it
-    does not match the (possibly renamed) outer folder. Glob instead.
-    """
-    for cand in sorted(glob.glob(os.path.join(run_dir, "*", "scalars"))):
-        return cand
-    return None
+def p95_or_none(values):
+    return values.quantile(0.95).item() if values.numel() else None
 
 
-def read_hparams(run_dir):
-    """Pull the factor settings out of the hparams dump."""
-    inner = None
-    for cand in os.listdir(run_dir):
-        p = os.path.join(run_dir, cand)
-        if os.path.isdir(p) and os.path.exists(os.path.join(p, "texts", "hparams0.txt")):
-            inner = p
-            break
-    if inner is None:
-        return {}
-    txt = open(os.path.join(inner, "texts", "hparams0.txt")).read()
-    out = {}
-    for key in ["obs_mode", "nearest_k", "goal_bonus_mode", "agent_collision_penalty",
-                "obstacle_proximity_penalty", "lr", "hidden_size"]:
-        m = re.search(rf"'{key}': ([^,}}]+)", txt)
-        if m:
-            out[key] = m.group(1).strip()
-    mc = re.search(r"model_config: \{.*?'hidden_size': (\d+)", txt)
-    if mc:
-        out["hidden_size"] = mc.group(1)
-    out["_inner"] = inner
-    return out
+@torch.no_grad()
+def evaluate(experiment, seed, exploration=ExplorationType.DETERMINISTIC):
+    env = experiment.test_env
+    scenario = env.scenario
+    env.set_seed(seed)
+    torch.manual_seed(seed)
+    initial = env.reset()
+    initial_obs = initial["agents", "observation"][:, 0]
+    start = initial_obs[:, :2]
+    goal_rel = initial_obs[:, 4:6]
+    if scenario.obstacles:
+        centers = torch.stack([obs.state.pos for obs in scenario.obstacles], dim=1)
+        radii = scenario.agent_radius + scenario.obstacle_radius
+        start_to_obstacle = centers - start[:, None]
+        projection = (start_to_obstacle * goal_rel[:, None]).sum(dim=-1)
+        projection = projection / goal_rel.square().sum(dim=-1, keepdim=True).clamp_min(
+            1e-12
+        )
+        closest = (
+            start_to_obstacle - projection.clamp(0, 1).unsqueeze(-1) * goal_rel[:, None]
+        )
+        blocked = (closest.norm(dim=-1) <= radii).any(dim=-1)
+    else:
+        blocked = torch.zeros(start.shape[0], dtype=torch.bool, device=start.device)
+
+    with set_exploration_type(exploration):
+        rollout = env.rollout(
+            experiment.max_steps,
+            policy=experiment.policy,
+            auto_cast_to_device=True,
+            break_when_any_done=False,
+            auto_reset=False,
+            tensordict=initial,
+        )
+    observation = rollout["next", "agents", "observation"][:, :, 0]
+    done = rollout["next", "done"].squeeze(-1)
+    valid = (done.long().cumsum(dim=1) - done.long()) == 0
+    reached = (
+        (observation[..., 4:6].norm(dim=-1) < scenario.goal.shape.radius) & valid
+    ).any(dim=1)
+
+    # Evaluate contact from signed circle clearance using the scenario's tolerance.
+    # The initial centers belong to the first episode even after auto-resets.
+    if scenario.obstacles:
+        clearance = (observation[..., :2].unsqueeze(2) - centers.unsqueeze(1)).norm(
+            dim=-1
+        )
+        clearance = clearance.amin(dim=-1) - radii
+        contact = (clearance <= scenario.min_collision_distance) & valid
+    else:
+        clearance = None
+        contact = torch.zeros_like(valid)
+    collided = contact.any(dim=1)
+    success = reached & ~collided
+    jumps = rollout["agents", "action"][:, :, 0].diff(dim=1).norm(dim=-1)
+    valid_pairs = valid[:, 1:]
+    reward = rollout["next", "agents", "reward"][:, :, 0, 0]
+    episode_steps = valid.sum(dim=1)
+    return {
+        "episodes": valid.shape[0],
+        "blocked_episodes": blocked.sum().item(),
+        "reach_rate": mean_or_none(reached),
+        "collision_rate": mean_or_none(collided),
+        "success_rate": mean_or_none(success),
+        "timeout_rate": mean_or_none(~reached),
+        "blocked_success_rate": mean_or_none(success[blocked]),
+        "open_success_rate": mean_or_none(success[~blocked]),
+        "steps_to_goal": mean_or_none(episode_steps[reached]),
+        "success_steps": mean_or_none(episode_steps[success]),
+        "action_jump_p95": p95_or_none(jumps[valid_pairs]),
+        "success_action_jump_p95": p95_or_none(jumps[valid_pairs & success[:, None]]),
+        "clearance_p05": (
+            clearance.masked_fill(~valid, torch.inf).amin(dim=1).quantile(0.05).item()
+            if clearance is not None
+            else None
+        ),
+        "action_scale": rollout["agents", "scale"][:, :, 0][valid].mean().item(),
+        "mean_return": (reward * valid).sum(dim=1).mean().item(),
+    }
 
 
-def diagnose(ckpt, run_dir):
-    exp = Experiment.reload_from_file(ckpt, experiment_patch={
-        "loggers": [], "evaluation": False, "create_json": False,
-        "render": False, "evaluation_episodes": N,
-        # Runs trained with --device cuda: evaluate on CPU like the rest.
-        "sampling_device": "cpu", "train_device": "cpu",
-        "buffer_device": "cpu", "restore_map_location": "cpu"})
-    env = exp.test_env
-    scen = env.scenario
-    with torch.no_grad(), set_exploration_type(ExplorationType.DETERMINISTIC):
-        td = env.rollout(T, policy=exp.policy, auto_cast_to_device=True,
-                         break_when_any_done=False)
-    o = td["next", "agents", "observation"][:, :, 0]
-    dg = o[..., 4:6].norm(dim=-1)
-    sp = o[..., 2:4].norm(dim=-1)
-    r = td["next", "agents", "reward"][:, :, 0, 0]
-    term = td["next", "terminated"][:, :, 0].float()
-    idx = term.argmax(1)
-    idx = torch.where(term.any(1), idx, torch.full_like(idx, T - 1))
-    mask = torch.arange(T)[None] <= idx[:, None]
-    reached = (dg < GOAL_R).any(1)
-    opos = torch.stack([x.state.pos for x in scen.obstacles], 1)
-    surf = (o[..., 0:2].unsqueeze(2) - opos.unsqueeze(1)).norm(dim=-1) - scen.obstacle_radius
-    min_surf = surf.min(-1).values
-    dither = (dg < 0.20) & (sp < 0.12)
-    with torch.no_grad(), set_exploration_type(ExplorationType.RANDOM):
-        t2 = exp.test_env.reset()
-        t2 = exp.policy(t2)
-    scale = t2["agents", "scale"].mean().item()
-    kl = ent = None
-    scalars = find_scalars_dir(run_dir)
-    if scalars:
-        for nm, key in [("train_agents_kl_approx", "kl"), ("train_agents_entropy", "ent")]:
-            f = os.path.join(scalars, f"{nm}.csv")
-            if os.path.exists(f):
-                a = np.loadtxt(f, delimiter=",", ndmin=2)
-                v = a[-20:, 1].mean()
-                if key == "kl":
-                    kl = v
-                else:
-                    ent = v
-    return dict(
-        obs_dim=o.shape[-1],
-        reach=reached.float().mean().item(),
-        ret=(r * mask).sum(1).mean().item(),
-        coll=((r < -0.05) & mask).sum(1).float().mean().item(),
-        min_surf=min_surf[mask].mean().item(),
-        near_surf=(min_surf <= 0.25).sum(1).float().mean().item(),
-        len=idx.float().mean().item(),
-        speed=((o[..., 2:4].norm(dim=-1)) * mask).sum(1).div(mask.sum(1)).mean().item(),
-        dither=dither[dg < 0.30].float().mean().item(),
-        scale=scale, kl=kl, ent=ent,
+def inspect_checkpoint(checkpoint, seed, episodes, sampled=False):
+    # Reloading writes config.pkl. Use a disposable output path to preserve the run.
+    with tempfile.TemporaryDirectory(prefix="enn-eval-") as folder:
+        experiment = Experiment.reload_from_file(
+            str(checkpoint),
+            experiment_patch={
+                "save_folder": folder,
+                "loggers": [],
+                "evaluation": False,
+                "create_json": False,
+                "render": False,
+                "evaluation_episodes": episodes,
+                "sampling_device": "cpu",
+                "train_device": "cpu",
+                "buffer_device": "cpu",
+                "restore_map_location": "cpu",
+            },
+        )
+        try:
+            experiment.policy.eval()
+            metrics = evaluate(experiment, seed)
+            if sampled:
+                metrics["sampled"] = evaluate(experiment, seed, ExplorationType.RANDOM)
+            return metrics
+        finally:
+            experiment.close()
+
+
+def training_diagnostics(checkpoint):
+    run = checkpoint.parent.parent
+    # Output folders may have been renamed since the inner CSV directory was created.
+    scalars = next(run.glob("*/scalars"), None)
+    diagnostics = {}
+    if scalars is not None:
+        frames = int(checkpoint.stem.rsplit("_", 1)[-1])
+        counter = scalars / "counters_total_frames.csv"
+        last_iter = float("inf")
+        if counter.exists():
+            progress = np.loadtxt(counter, delimiter=",", ndmin=2)
+            completed = progress[progress[:, 1] <= frames, 0]
+            last_iter = completed[-1] if completed.size else -float("inf")
+        for name in ("kl_approx", "clip_fraction", "entropy", "action_jump_sq"):
+            path = scalars / f"train_agents_{name}.csv"
+            if path.exists():
+                points = np.loadtxt(path, delimiter=",", ndmin=2)
+                values = points[points[:, 0] <= last_iter, 1]
+                if values.size:
+                    diagnostics[name] = float(values[-20:].mean())
+    return diagnostics
+
+
+def format_metric(value, fmt):
+    return format(value, fmt) if value is not None else "n/a"
+
+
+def select_checkpoint(path, seed, episodes):
+    if path.is_file():
+        return path, None
+    checkpoints = sorted(
+        path.glob("checkpoints/checkpoint_*.pt"),
+        key=lambda candidate: int(candidate.stem.rsplit("_", 1)[-1]),
     )
+    if not checkpoints:
+        raise ValueError(f"No checkpoints in {path}")
+    if seed is None:
+        return checkpoints[-1], None
 
+    def rank(metrics):
+        jump = metrics["success_action_jump_p95"]
+        return metrics["success_rate"], -jump if jump is not None else -float("inf")
 
-def short_label(folder):
-    """Strip the constant prefix so the informative suffix is visible."""
-    b = os.path.basename(folder)
-    b = re.sub(r"^ippo_navigation_obs_avoidance_(engrammodel|grumodel|gru)__", "", b)
-    b = re.sub(r"_[0-9a-f]{8}_", " ", b)
-    return b.replace("ippo_navigation_obs_avoidance_", "")
+    scores = {
+        checkpoint: inspect_checkpoint(checkpoint, seed, episodes)
+        for checkpoint in checkpoints
+    }
+    selected = max(
+        reversed(checkpoints), key=lambda checkpoint: rank(scores[checkpoint])
+    )
+    return selected, scores[selected]
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("runs", nargs="*", help="label:path (default: auto-discover)")
-    p.add_argument("--only-latest", action="store_true")
-    args = p.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "runs", nargs="*", help="label:checkpoint or label:experiment-folder"
+    )
+    parser.add_argument("--seed", type=int, default=20261207, help="Test map seed.")
+    parser.add_argument("--episodes", type=int, default=300)
+    parser.add_argument("--validation-seed", type=int)
+    parser.add_argument("--validation-episodes", type=int, default=128)
+    parser.add_argument(
+        "--only-latest", action="store_true", help="Select the latest checkpoint."
+    )
+    parser.add_argument("--sampled", action="store_true")
+    parser.add_argument("--json", type=Path, help="Save the metrics to this path.")
+    args = parser.parse_args()
+    if min(args.episodes, args.validation_episodes) < 1:
+        parser.error("Episode counts must be positive.")
+    if args.validation_seed == args.seed:
+        parser.error("Validation and test seeds must differ.")
+    if args.only_latest and args.validation_seed is not None:
+        parser.error("Choose --only-latest or --validation-seed.")
 
     if args.runs:
-        runs = [r.split(":", 1) for r in args.runs]
+        runs = [entry.split(":", 1) for entry in args.runs]
     else:
-        runs = []
-        for d in sorted(glob.glob("examples/outputs/ippo_navigation_obs_avoidance_*")):
-            if not os.path.isdir(d):
-                continue
-            ck = sorted(glob.glob(os.path.join(d, "checkpoints", "checkpoint_*.pt")),
-                        key=lambda x: int(re.findall(r"(\d+)", os.path.basename(x))[-1]))
-            if not ck:
-                continue
-            runs.append((short_label(d), ck[-1]))
+        runs = [
+            (path.name, str(path))
+            for path in sorted(
+                Path("examples/outputs").glob("ippo_navigation_obs_avoidance_*")
+            )
+            if any(path.glob("checkpoints/checkpoint_*.pt"))
+        ]
+    if not runs:
+        parser.error("No runs with checkpoints found.")
 
-    hdr = (f"{'run':<52}{'obs':>5}{'pen':>9}{'lr':>8}{'act':>5}"
-           f"{'reach':>7}{'ret':>7}{'coll':>6}{'surf':>7}{'near':>6}"
-           f"{'len':>5}{'dither':>7}{'scale':>7}{'KL':>7}{'ent':>7}")
-    print(hdr)
-    print("-" * len(hdr))
-    for label, ckpt in runs:
-        run_dir = os.path.dirname(os.path.dirname(ckpt))
-        hp = read_hparams(run_dir)
-        try:
-            d = diagnose(ckpt, run_dir)
-        except Exception as e:
-            print(f"{label[:51]:<52} ERROR {type(e).__name__}: {str(e)[:40]}")
-            continue
-        actor = "GRU" if "gru" in os.path.basename(run_dir) else "ENN"
-        pen = f"{hp.get('agent_collision_penalty','?')}/{hp.get('obstacle_proximity_penalty','?')}"
-        # obs_mode is missing from the hparams of runs started before the
-        # option existed; infer it from the observation width.
-        obs = hp.get("obs_mode")
-        if not obs or obs == "?":
-            obs = {9: "near", 15: "nk", 22: "lid16"}.get(d["obs_dim"], str(d["obs_dim"]))
-        print(f"{label[:51]:<52}{obs:>5}{pen:>9}"
-              f"{hp.get('lr','?'):>8}{actor:>5}"
-              f"{d['reach']:>7.3f}{d['ret']:>7.2f}{d['coll']:>6.2f}"
-              f"{d['min_surf']:>7.3f}{d['near_surf']:>6.1f}{d['len']:>5.0f}"
-              f"{d['dither']*100:>6.1f}%{d['scale']:>7.3f}"
-              f"{(d['kl'] if d['kl'] is not None else float('nan')):>7.2f}"
-              f"{(d['ent'] if d['ent'] is not None else float('nan')):>7.2f}")
+    results = []
+    for label, path in runs:
+        checkpoint, validation = select_checkpoint(
+            Path(path).resolve(), args.validation_seed, args.validation_episodes
+        )
+        metrics = inspect_checkpoint(checkpoint, args.seed, args.episodes, args.sampled)
+        results.append(
+            {
+                "label": label,
+                "checkpoint": str(checkpoint),
+                "validation": validation,
+                "test": metrics,
+                "train_last_20": training_diagnostics(checkpoint),
+            }
+        )
+
+    print(
+        f"{'run':<29} {'reach':>7} {'contact':>7} {'safe':>7} {'blocked':>7} {'steps':>7} {'jump p95':>9} {'safe jump':>9}"
+    )
+    for result in results:
+        print(f"{result['label']:<29}", end="")
+        metrics = result["test"]
+        for key in (
+            "reach_rate",
+            "collision_rate",
+            "success_rate",
+            "blocked_success_rate",
+        ):
+            print(f" {format_metric(metrics[key], '.1%'):>7}", end="")
+        print(f" {format_metric(metrics['steps_to_goal'], '.1f'):>7}", end="")
+        for key in ("action_jump_p95", "success_action_jump_p95"):
+            print(f" {format_metric(metrics[key], '.3f'):>9}", end="")
+        print()
+    if args.json:
+        args.json.write_text(
+            json.dumps(
+                {
+                    "test_seed": args.seed,
+                    "validation_seed": args.validation_seed,
+                    "runs": results,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
 
 
 if __name__ == "__main__":

@@ -11,10 +11,9 @@ with lidar values ``(range - d) / range`` in [0, 1] (0 = clear, 1 = touching).
 A holonomic agent never rotates, so ray i always points at world angle
 ``2*pi*i/n_rays``.
 
-The defaults match the best fixed-input ENN baseline
-(``a21c9980``: penW, one_time goal bonus 1.0, lr 1e-4, hidden 32, MLP
-[32, 32], critic [64, 64], minibatch 3000, 3M frames) so results are
-directly comparable. Every flag of the base script is still accepted.
+The defaults use weak obstacle penalties and a one-time goal bonus.
+Use ``--minibatch-iters 5`` for the lower-update comparison and
+``--action-smoothness-coef 0.01`` to add action regularization after warm-up.
 """
 from run_ippo_enn_navigation_obs_avoidance import build_parser, main
 

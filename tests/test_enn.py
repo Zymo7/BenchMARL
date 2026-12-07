@@ -189,9 +189,11 @@ def test_ippo_collected_logprob_matches_replay(tmp_path):
     cfg.checkpoint_at_end = False
     cfg.save_folder = str(tmp_path)
     actor = EngramConfig.get_from_yaml()
+    algorithm = IppoConfig.get_from_yaml()
+    algorithm.action_smoothness_coef = 0.01
     exp = Experiment(
         task=task,
-        algorithm_config=IppoConfig.get_from_yaml(),
+        algorithm_config=algorithm,
         model_config=actor,
         critic_model_config=MlpConfig.get_from_yaml(),
         seed=0,
@@ -202,8 +204,9 @@ def test_ippo_collected_logprob_matches_replay(tmp_path):
     batch = next(collector_iter)  # second batch starts mid-episode
     assert ("agents", "enn_trace_0") in batch.keys(True, True)
     assert not batch["is_init"][:, 0].all()
-    policy = exp.losses["agents"].actor_network
-    logp_key = exp.losses["agents"].tensor_keys.sample_log_prob
+    loss = exp.losses["agents"]
+    policy = loss.actor_network
+    logp_key = loss.tensor_keys.sample_log_prob
     for start in (0, 11):
         seg = batch[:, start:].clone()
         stored = seg.get(logp_key).clone()
@@ -211,6 +214,52 @@ def test_ippo_collected_logprob_matches_replay(tmp_path):
             dist = policy.get_dist(seg)
             replayed = dist.log_prob(seg["agents", "action"])
         torch.testing.assert_close(replayed, stored, rtol=1e-4, atol=1e-4)
+
+    train_batch = exp.algorithm.process_batch("agents", batch.clone())
+    with torch.no_grad():
+        action = policy.get_dist(train_batch.clone()).deterministic_sample
+        valid_pairs = ~train_batch["is_init"][:, 1:, 0]
+        assert valid_pairs.any() and not valid_pairs.all()
+        expected = action.diff(dim=1).square().sum(-1)[valid_pairs].mean()
+        regularized = loss(train_batch)
+        loss.smoothness_coef = 0.0
+        baseline = loss(train_batch)
+    torch.testing.assert_close(regularized["action_jump_sq"], expected)
+    torch.testing.assert_close(
+        regularized["loss_objective"],
+        baseline["loss_objective"] + algorithm.action_smoothness_coef * expected,
+    )
+    exp.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_navigation_timeout_flags(legacy):
+    from benchmarl.environments import VmasTask
+
+    task = VmasTask.NAVIGATION_OBS_AVOIDANCE.get_from_yaml()
+    task.config.update(
+        max_steps=2, n_static_obstacles=0, separate_time_limit=not legacy
+    )
+    env = task.get_env_fun(num_envs=2, continuous_actions=True, seed=0, device="cpu")()
+    initial = env.reset()
+    scenario = env.scenario
+    agent = scenario.world.agents[0]
+    agent.set_pos(torch.zeros(2, 2), batch_index=None)
+    scenario.goal.set_pos(torch.tensor([[0.0, 0.0], [0.8, 0.0]]), batch_index=None)
+    initial.set(("agents", "action"), torch.zeros(2, 1, 2))
+    transition, current = env.step_and_maybe_reset(initial)
+    assert transition["next", "done"][:, 0].tolist() == [True, False]
+    assert transition["next", "terminated"][:, 0].tolist() == [True, False]
+    if not legacy:
+        torch.testing.assert_close(current["step_count"][:, 0], torch.tensor([0, 1]))
+
+    current.set(("agents", "action"), torch.zeros(2, 1, 2))
+    last = env.step(current)["next"]
+    assert last["done"][1, 0]
+    assert last["terminated"][1, 0].item() is legacy
+    if not legacy:
+        assert last["truncated"][1, 0]
+    env.close()
 
 
 def test_navigation_lidar_obs():

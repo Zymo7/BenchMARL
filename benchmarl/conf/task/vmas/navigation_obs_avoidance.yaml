@@ -2,6 +2,7 @@ defaults:
   - _self_
 
 max_steps: 800
+separate_time_limit: true
 
 # Static obstacles
 n_static_obstacles: 3

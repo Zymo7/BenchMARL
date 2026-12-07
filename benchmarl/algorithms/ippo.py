@@ -8,7 +8,7 @@ from dataclasses import dataclass, MISSING
 from typing import Dict, Iterable, Tuple, Type
 
 import torch
-from tensordict import TensorDictBase
+from tensordict import TensorDictBase, TensorDictParams
 from tensordict.nn import TensorDictModule, TensorDictSequential
 from tensordict.nn.distributions import NormalParamExtractor
 from torch.distributions import Categorical
@@ -19,6 +19,38 @@ from torchrl.objectives import ClipPPOLoss, LossModule, ValueEstimators
 
 from benchmarl.algorithms.common import Algorithm, AlgorithmConfig
 from benchmarl.models.common import ModelConfig
+
+
+class _SmoothActionPPOLoss(ClipPPOLoss):
+    """Penalize changes in deterministic actions on recurrent PPO batches."""
+
+    actor_network: TensorDictModule
+    critic_network: TensorDictModule
+    actor_network_params: TensorDictParams
+    critic_network_params: TensorDictParams
+    target_actor_network_params: TensorDictParams
+    target_critic_network_params: TensorDictParams
+    smoothness_coef: float = 0.0
+
+    def forward(self, tensordict: TensorDictBase) -> TensorDictBase:
+        losses = super().forward(tensordict)
+        if self.smoothness_coef == 0:
+            return losses
+
+        with self.actor_network_params.to_module(self.actor_network):
+            dist = self.actor_network.get_dist(tensordict.clone(False))
+        action = dist.deterministic_sample
+        jump_sq = (action[:, 1:] - action[:, :-1]).square().sum(dim=-1)
+        done = tensordict.get(("next", *self.tensor_keys.done))[:, :-1, :, 0]
+        reset = tensordict["is_init"][:, 1:, 0].unsqueeze(-1)
+        valid = ~(done | reset)
+        smoothness = jump_sq.masked_fill(~valid, 0).sum() / valid.sum().clamp_min(1)
+        losses["loss_objective"] = (
+            losses["loss_objective"] + self.smoothness_coef * smoothness
+        )
+        losses["action_jump_sq"] = smoothness.detach()
+        losses["action_smoothness_coef"] = smoothness.new_tensor(self.smoothness_coef)
+        return losses
 
 
 class Ippo(Algorithm):
@@ -39,6 +71,11 @@ class Ippo(Algorithm):
         minibatch_advantage (bool): if ``True``, advantage computation is perfomend on minibatches of size
             ``experiment.config.on_policy_minibatch_size`` instead of the full
             ``experiment.config.on_policy_collected_frames_per_batch``, this helps not exploding memory usage
+        action_smoothness_coef (float): weight for the squared change in bounded
+            deterministic actions between adjacent steps of a recurrent actor.
+            Zero disables the penalty.
+        action_smoothness_warmup_frames (int): collected frames before applying the penalty.
+        action_smoothness_ramp_frames (int): frames to ramp linearly to the full weight.
 
     """
 
@@ -53,6 +90,9 @@ class Ippo(Algorithm):
         scale_mapping: str,
         use_tanh_normal: bool,
         minibatch_advantage: bool,
+        action_smoothness_coef: float = 0.0,
+        action_smoothness_warmup_frames: int = 0,
+        action_smoothness_ramp_frames: int = 0,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -66,6 +106,16 @@ class Ippo(Algorithm):
         self.scale_mapping = scale_mapping
         self.use_tanh_normal = use_tanh_normal
         self.minibatch_advantage = minibatch_advantage
+        self.action_smoothness_coef = action_smoothness_coef
+        self.action_smoothness_warmup_frames = action_smoothness_warmup_frames
+        self.action_smoothness_ramp_frames = action_smoothness_ramp_frames
+        if (
+            not action_smoothness_coef >= 0
+            or min(action_smoothness_warmup_frames, action_smoothness_ramp_frames) < 0
+        ):
+            raise ValueError(
+                "Action smoothness coefficient and frame counts must be nonnegative."
+            )
 
     #############################
     # Overridden abstract methods
@@ -75,7 +125,12 @@ class Ippo(Algorithm):
         self, group: str, policy_for_loss: TensorDictModule, continuous: bool
     ) -> Tuple[LossModule, bool]:
         # Loss
-        loss_module = ClipPPOLoss(
+        loss_class = ClipPPOLoss
+        if self.action_smoothness_coef:
+            if not (continuous and self.use_tanh_normal and self.model_config.is_rnn):
+                raise ValueError("Action smoothness requires a recurrent TanhNormal actor.")
+            loss_class = _SmoothActionPPOLoss
+        loss_module = loss_class(
             actor=policy_for_loss,
             critic=self.get_critic(group),
             clip_epsilon=self.clip_epsilon,
@@ -229,6 +284,12 @@ class Ippo(Algorithm):
             )
 
         loss = self.get_loss_and_updater(group)[0]
+        if self.action_smoothness_coef:
+            frames = self.experiment.total_frames - self.action_smoothness_warmup_frames
+            ramp = self.action_smoothness_ramp_frames
+            fraction = min(max(frames / ramp, 0.0), 1.0) if ramp else float(frames >= 0)
+            loss.smoothness_coef = self.action_smoothness_coef * fraction
+
         if self.minibatch_advantage:
             increment = -(
                 -self.experiment.config.train_minibatch_size(self.on_policy)
@@ -309,6 +370,9 @@ class IppoConfig(AlgorithmConfig):
     scale_mapping: str = MISSING
     use_tanh_normal: bool = MISSING
     minibatch_advantage: bool = MISSING
+    action_smoothness_coef: float = 0.0
+    action_smoothness_warmup_frames: int = 0
+    action_smoothness_ramp_frames: int = 0
 
     @staticmethod
     def associated_class() -> Type[Algorithm]:

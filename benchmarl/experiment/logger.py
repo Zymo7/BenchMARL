@@ -139,6 +139,11 @@ class Logger:
             # group_episode_rewards has shape (n_episodes) as we took the mean over agents in the group
             groups_episode_rewards.append(group_episode_rewards)
 
+            action_scale = batch.get((group, "scale"), None)
+            if action_scale is not None:
+                to_log[f"collection/{group}/action_scale_mean"] = (
+                    action_scale.float().mean().item()
+                )
             if "info" in batch.get(("next", group)).keys():
                 to_log.update(
                     {

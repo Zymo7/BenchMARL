@@ -12,6 +12,7 @@ from typing import Optional
 class TaskConfig:
     # Scenario limits
     max_steps: int = 200
+    separate_time_limit: bool = True
 
     # Static obstacles
     n_static_obstacles: int = 3

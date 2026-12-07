@@ -91,6 +91,8 @@ def build_parser():
                    help="Goal bonus. With --goal-bonus-mode one_time use a "
                         "large value (e.g. 1.0); with per_step keep it small.")
     p.add_argument("--max-steps", type=int, default=200)
+    p.add_argument("--legacy-time-limit", action="store_true",
+                   help="Use VMAS's original combined termination flag for ablations.")
 
     # Actor (shared by ENN and GRU)
     p.add_argument("--hidden-size", type=int, default=16)
@@ -116,8 +118,13 @@ def build_parser():
     p.add_argument("--frames-per-batch", type=int, default=6000)
     p.add_argument("--n-envs", type=int, default=30)
     p.add_argument("--minibatch-size", type=int, default=400)
-    p.add_argument("--minibatch-iters", type=int, default=15)
+    p.add_argument("--minibatch-iters", type=int, default=15,
+                   help="PPO passes per batch. Use 5 for the lower-update comparison.")
     p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--action-smoothness-coef", type=float, default=0.0,
+                   help="Actor loss weight for squared changes in deterministic actions.")
+    p.add_argument("--action-smoothness-warmup-frames", type=int, default=150_000)
+    p.add_argument("--action-smoothness-ramp-frames", type=int, default=300_000)
     p.add_argument("--device", default="cpu",
                    help="Used for both sampling and training.")
     p.add_argument("--evaluation-interval", type=int, default=120_000)
@@ -190,6 +197,10 @@ def save_results(experiment, args):
         "iters": experiment.n_iters_performed,
         "last_collected_mean_return": experiment.mean_return,
         "task": dict(experiment.task.config),
+        "minibatch_iters": experiment.config.on_policy_n_minibatch_iters,
+        "action_smoothness_coef": experiment.algorithm_config.action_smoothness_coef,
+        "action_smoothness_warmup_frames": experiment.algorithm_config.action_smoothness_warmup_frames,
+        "action_smoothness_ramp_frames": experiment.algorithm_config.action_smoothness_ramp_frames,
         "actor_config": {
             k: v for k, v in vars(experiment.model_config).items()
             if not k.startswith("_")
@@ -270,7 +281,7 @@ def main(args=None):
         export_from_checkpoint(args)
         return
 
-    task =VmasTask.NAVIGATION_OBS_AVOIDANCE.get_from_yaml()
+    task = VmasTask.NAVIGATION_OBS_AVOIDANCE.get_from_yaml()
     task.config.update(
         n_static_obstacles=args.n_static_obstacles,
         obstacle_radius=args.obstacle_radius,
@@ -287,6 +298,7 @@ def main(args=None):
         goal_bonus_mode=args.goal_bonus_mode,
         final_reward=args.final_reward,
         max_steps=args.max_steps,
+        separate_time_limit=not args.legacy_time_limit,
     )
 
     cfg = ExperimentConfig.get_from_yaml()
@@ -298,6 +310,7 @@ def main(args=None):
     cfg.on_policy_n_minibatch_iters = args.minibatch_iters
     cfg.lr = args.lr
     cfg.evaluation = not args.no_evaluation
+    cfg.evaluation_static = True
     cfg.evaluation_interval = args.evaluation_interval
     cfg.evaluation_episodes = args.evaluation_episodes
     cfg.render = args.render
@@ -313,9 +326,13 @@ def main(args=None):
         layer_class=torch.nn.Linear,
         activation_class=torch.nn.Tanh,
     )
+    algorithm = IppoConfig.get_from_yaml()
+    algorithm.action_smoothness_coef = args.action_smoothness_coef
+    algorithm.action_smoothness_warmup_frames = args.action_smoothness_warmup_frames
+    algorithm.action_smoothness_ramp_frames = args.action_smoothness_ramp_frames
     experiment = Experiment(
         task=task,
-        algorithm_config=IppoConfig.get_from_yaml(),
+        algorithm_config=algorithm,
         model_config=make_actor_config(args),
         critic_model_config=critic,
         seed=args.seed,

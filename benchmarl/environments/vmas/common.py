@@ -7,7 +7,7 @@ import copy
 from typing import Callable, Dict, List, Optional
 
 from torchrl.data import Composite
-from torchrl.envs import EnvBase
+from torchrl.envs import EnvBase, StepCounter, TransformedEnv
 from torchrl.envs.libs.vmas import VmasEnv
 
 from benchmarl.environments.common import Task, TaskClass
@@ -23,16 +23,26 @@ class VmasClass(TaskClass):
         device: DEVICE_TYPING,
     ) -> Callable[[], EnvBase]:
         config = copy.deepcopy(self.config)
-        return lambda: VmasEnv(
-            scenario=self.name.lower(),
-            num_envs=num_envs,
-            continuous_actions=continuous_actions,
-            seed=seed,
-            device=device,
-            categorical_actions=True,
-            clamp_actions=True,
-            **config,
-        )
+        separate_time_limit = config.pop("separate_time_limit", False)
+        time_limit = config.pop("max_steps") if separate_time_limit else None
+
+        def make_env():
+            env = VmasEnv(
+                scenario=self.name.lower(),
+                num_envs=num_envs,
+                continuous_actions=continuous_actions,
+                seed=seed,
+                device=device,
+                categorical_actions=True,
+                clamp_actions=True,
+                **config,
+            )
+            if separate_time_limit:
+                # VMAS combines its internal horizon with scenario termination.
+                env = TransformedEnv(env, StepCounter(max_steps=time_limit))
+            return env
+
+        return make_env
 
     def supports_continuous_actions(self) -> bool:
         return True
