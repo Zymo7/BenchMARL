@@ -159,13 +159,15 @@ class MultiAgentGRU(torch.nn.Module):
         input,
         is_init,
         h_0=None,
+        *,
+        sequence=None,
     ):
         # Input and output always have the multiagent dimension
         # Hidden states always have it apart from when it is centralized and share params
         # is_init never has it
 
         assert is_init is not None, "We need to pass is_init"
-        training = h_0 is None
+        training = h_0 is None if sequence is None else sequence
 
         missing_batch = False
         if (
@@ -197,7 +199,7 @@ class MultiAgentGRU(torch.nn.Module):
         assert is_init.shape == (batch, seq, 1)
         is_init = is_init.unsqueeze(-2).expand(batch, seq, self.n_agents, 1)
 
-        if training:
+        if h_0 is None:
             if self.centralised and self.share_params:
                 shape = (
                     batch,
@@ -294,6 +296,8 @@ class Gru(Model):
             GRU layer except the last layer, with dropout probability equal to
             :attr:`dropout`. Default: 0
         compile (bool): If ``True``, compiles underlying gru model. Default: ``False``
+        replay_hidden_state (bool): Restore the collector state at the start of
+            each training sequence. Default: ``False``.
 
     """
 
@@ -304,6 +308,7 @@ class Gru(Model):
         bias: bool,
         dropout: float,
         compile: bool,
+        replay_hidden_state: bool = False,
         **kwargs,
     ):
 
@@ -321,7 +326,10 @@ class Gru(Model):
             is_critic=kwargs.pop("is_critic"),
         )
 
-        self.hidden_state_name = (self.agent_group, f"_hidden_gru_{self.model_index}")
+        self.replay_hidden_state = replay_hidden_state
+        self.hidden_state_name = (
+            self.agent_group, _hidden_state_key(self.model_index, replay_hidden_state)
+        )
         self.rnn_keys = unravel_key_list(["is_init", self.hidden_state_name])
         self.in_keys += self.rnn_keys
 
@@ -439,11 +447,14 @@ class Gru(Model):
         )
         h_0 = tensordict.get(self.hidden_state_name, None)
         is_init = tensordict.get("is_init")
-        training = h_0 is None
+        sequence = tensordict.batch_dims == 2 if self.replay_hidden_state else None
+        training = h_0 is None if sequence is None else sequence
 
         # Has multi-agent input dimension
         if self.input_has_agent_dim:
-            output, h_n = self.gru(input, is_init, h_0)
+            if sequence and h_0 is not None:
+                h_0 = h_0[:, 0]
+            output, h_n = self.gru(input, is_init, h_0, sequence=sequence)
             if not self.output_has_agent_dim:
                 output = output[..., 0, :]
         else:  # Is a global input, this is a critic
@@ -485,6 +496,12 @@ class Gru(Model):
         return tensordict
 
 
+def _hidden_state_key(model_index, replay_hidden_state):
+    # The collector omits private keys from its output batches.
+    prefix = "" if replay_hidden_state else "_"
+    return f"{prefix}hidden_gru_{model_index}"
+
+
 @dataclass
 class GruConfig(ModelConfig):
     """Dataclass config for a :class:`~benchmarl.models.Gru`."""
@@ -502,6 +519,7 @@ class GruConfig(ModelConfig):
     mlp_activation_kwargs: Optional[dict] = None
     mlp_norm_class: Type[nn.Module] = None
     mlp_norm_kwargs: Optional[dict] = None
+    replay_hidden_state: bool = False
 
     @staticmethod
     def associated_class():
@@ -514,7 +532,7 @@ class GruConfig(ModelConfig):
     def get_model_state_spec(self, model_index: int = 0) -> Composite:
         spec = Composite(
             {
-                f"_hidden_gru_{model_index}": Unbounded(
+                _hidden_state_key(model_index, self.replay_hidden_state): Unbounded(
                     shape=(self.n_layers, self.hidden_size)
                 )
             }

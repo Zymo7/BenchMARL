@@ -15,6 +15,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+DEFAULT_FIGURE_PATH = (
+    Path(__file__).resolve().parent
+    / "outputs/ENN_single_agent_navigation/figures/enn_comparison.png"
+)
+
 PANELS = [
     ("eval_reward_episode_reward_mean", "eval return"),
     ("eval_reward_episode_len_mean", "eval episode length (steps)"),
@@ -54,7 +59,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--run", action="append", required=True,
                    help="label:path")
-    p.add_argument("-o", "--output", default="enn_comparison.png")
+    p.add_argument("-o", "--output", type=Path, default=DEFAULT_FIGURE_PATH)
     args = p.parse_args()
 
     runs = []
@@ -79,10 +84,11 @@ def main():
         ax.set_xlabel("iteration")
     axes.ravel()[0].legend(fontsize=9)
     fig.suptitle(
-        "IPPO on navigation_obs_avoidance: " + " vs ".join(l for l, _ in runs),
+        "IPPO on navigation_obs_avoidance: " + " vs ".join(label for label, _ in runs),
         fontsize=11,
     )
     fig.tight_layout(rect=(0, 0, 1, 0.94))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=110)
     print(f"saved {args.output}")
 

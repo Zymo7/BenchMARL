@@ -17,6 +17,11 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 from benchmarl.experiment import Experiment
 
 
+SINGLE_AGENT_OUTPUT_DIR = (
+    Path(__file__).resolve().parent / "outputs/ENN_single_agent_navigation"
+)
+
+
 def mean_or_none(values):
     return values.float().mean().item() if values.numel() else None
 
@@ -106,7 +111,7 @@ def evaluate(experiment, seed, exploration=ExplorationType.DETERMINISTIC):
     }
 
 
-def inspect_checkpoint(checkpoint, seed, episodes, sampled=False):
+def inspect_checkpoint(checkpoint, seed, episodes, sampled=False, *, evaluator=evaluate):
     # Reloading writes config.pkl. Use a disposable output path to preserve the run.
     with tempfile.TemporaryDirectory(prefix="enn-eval-") as folder:
         experiment = Experiment.reload_from_file(
@@ -126,9 +131,9 @@ def inspect_checkpoint(checkpoint, seed, episodes, sampled=False):
         )
         try:
             experiment.policy.eval()
-            metrics = evaluate(experiment, seed)
+            metrics = evaluator(experiment, seed)
             if sampled:
-                metrics["sampled"] = evaluate(experiment, seed, ExplorationType.RANDOM)
+                metrics["sampled"] = evaluator(experiment, seed, ExplorationType.RANDOM)
             return metrics
         finally:
             experiment.close()
@@ -215,7 +220,7 @@ def main():
         runs = [
             (path.name, str(path))
             for path in sorted(
-                Path("examples/outputs").glob("ippo_navigation_obs_avoidance_*")
+                SINGLE_AGENT_OUTPUT_DIR.rglob("ippo_navigation_obs_avoidance_*")
             )
             if any(path.glob("checkpoints/checkpoint_*.pt"))
         ]

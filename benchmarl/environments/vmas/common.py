@@ -27,8 +27,19 @@ class VmasClass(TaskClass):
         time_limit = config.pop("max_steps") if separate_time_limit else None
 
         def make_env():
+            scenario = self.name.lower()
+            step_counter = StepCounter
+            if scenario == "multi_navigation_obs_avoidance":
+                from ._multi_navigation_scenario import Scenario
+
+                scenario = Scenario()
+            elif scenario == "swarm_navigation":
+                from ._swarm_navigation_scenario import Scenario, SwarmStepCounter
+
+                scenario = Scenario()
+                step_counter = SwarmStepCounter
             env = VmasEnv(
-                scenario=self.name.lower(),
+                scenario=scenario,
                 num_envs=num_envs,
                 continuous_actions=continuous_actions,
                 seed=seed,
@@ -39,7 +50,7 @@ class VmasClass(TaskClass):
             )
             if separate_time_limit:
                 # VMAS combines its internal horizon with scenario termination.
-                env = TransformedEnv(env, StepCounter(max_steps=time_limit))
+                env = TransformedEnv(env, step_counter(max_steps=time_limit))
             return env
 
         return make_env
@@ -48,7 +59,7 @@ class VmasClass(TaskClass):
         return True
 
     def supports_discrete_actions(self) -> bool:
-        return True
+        return self.name.lower() != "swarm_navigation"
 
     def has_render(self, env: EnvBase) -> bool:
         return True
@@ -101,6 +112,8 @@ class VmasTask(Task):
     NAVIGATION_OBS = None
     NAVIGATION_DYNAMIC_OBS = None
     NAVIGATION_OBS_AVOIDANCE = None
+    MULTI_NAVIGATION_OBS_AVOIDANCE = None
+    SWARM_NAVIGATION = None
     NAVIGATION_STATIC_DYNAMIC_OBS = None
     TRANSPORT = None
     REVERSE_TRANSPORT = None

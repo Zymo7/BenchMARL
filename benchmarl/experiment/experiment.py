@@ -962,6 +962,12 @@ class Experiment(CallbackNotifier):
         )
         state_dict = OrderedDict(
             state=state,
+            optimizers={
+                group: {
+                    name: optimizer.state_dict() for name, optimizer in items.items()
+                }
+                for group, items in self.optimizers.items()
+            },
             **{f"loss_{k}": item.state_dict() for k, item in self.losses.items()},
             **{
                 f"buffer_{k}": item.state_dict()
@@ -984,6 +990,9 @@ class Experiment(CallbackNotifier):
         """
         for group in self.group_map.keys():
             self.losses[group].load_state_dict(state_dict[f"loss_{group}"])
+            saved_optimizers = state_dict.get("optimizers", {}).get(group, {})
+            for name, optimizer_state in saved_optimizers.items():
+                self.optimizers[group][name].load_state_dict(optimizer_state)
             if state_dict[f"buffer_{group}"] is not None:
                 self.replay_buffers[group].load_state_dict(
                     state_dict[f"buffer_{group}"]
@@ -998,16 +1007,20 @@ class Experiment(CallbackNotifier):
 
     def _save_experiment(self) -> None:
         """Checkpoint trainer"""
-        if self.config.keep_checkpoints_num is not None:
-            while len(self._checkpointed_files) >= self.config.keep_checkpoints_num:
-                file_to_delete = self._checkpointed_files.popleft()
-                file_to_delete.unlink(missing_ok=False)
-
         checkpoint_folder = self.folder_name / "checkpoints"
         checkpoint_folder.mkdir(parents=False, exist_ok=True)
         checkpoint_file = checkpoint_folder / f"checkpoint_{self.total_frames}.pt"
-        torch.save(self.state_dict(), checkpoint_file)
-        self._checkpointed_files.append(checkpoint_file)
+        temporary = checkpoint_file.with_suffix(".tmp")
+        try:
+            torch.save(self.state_dict(), temporary)
+            temporary.replace(checkpoint_file)
+        finally:
+            temporary.unlink(missing_ok=True)
+        if checkpoint_file not in self._checkpointed_files:
+            self._checkpointed_files.append(checkpoint_file)
+        if self.config.keep_checkpoints_num is not None:
+            while len(self._checkpointed_files) > self.config.keep_checkpoints_num:
+                self._checkpointed_files.popleft().unlink()
 
     def _load_experiment(self) -> Experiment:
         """Load trainer from checkpoint"""

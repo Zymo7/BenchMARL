@@ -1,6 +1,6 @@
 """IPPO training on ``navigation_obs_avoidance`` with lidar obstacle sensing.
 
-Same task, actors (``--actor enn|gru``) and training loop as
+Same task, actors (``--actor enn|gru|mlp``) and training loop as
 ``run_ippo_enn_navigation_obs_avoidance.py``; only the obstacle part of the
 observation changes. The agent carries a 360-degree VMAS Lidar that sees
 obstacles only, and the observation is

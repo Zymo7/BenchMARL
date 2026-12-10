@@ -1,0 +1,19 @@
+defaults:
+  - _self_
+
+max_steps: 240
+separate_time_limit: true
+layout: mixed
+lidar_range: 1.2
+neighbor_range: 0.85
+cohesion_soft: 0.45
+cohesion_limit: 0.65
+goal_radius: 0.42
+goal_speed: 0.15
+goal_hold_steps: 6
+progress_weight: 2.0
+cohesion_penalty: 0.04
+proximity_penalty: 0.03
+step_cost: 0.002
+success_reward: 2.0
+failure_penalty: 1.5

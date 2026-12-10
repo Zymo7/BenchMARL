@@ -1,17 +1,17 @@
-"""IPPO training on ``navigation_obs_avoidance`` with a recurrent actor.
+"""IPPO training on ``navigation_obs_avoidance`` with an ENN, GRU or MLP actor.
 
 The actor is selected with ``--actor``:
 
 * ``enn``  standard Engram Neural Network (``benchmarl.models.EngramConfig``)
 * ``gru``  BenchMARL GRU, same hidden size and MLP head
+* ``mlp``  feedforward BenchMARL MLP using ``--mlp-cells`` as hidden widths
 
 ``--alpha 0`` with ``--actor enn`` gives the no-Hebbian-trace ablation
 (memory read uses the learned bank ``M`` only). The critic is always an MLP.
 All other settings are shared between the variants, so runs differ only in
 the actor.
 
-Outputs go to ``examples/outputs/<experiment name>/``, matching the other
-methods in this repo:
+Outputs go to ``examples/outputs/ENN_single_agent_navigation/runs/<experiment name>/``.
 
 * ``<name>/<name>/scalars``   csv training curves
 * ``<name>/checkpoints/``     periodic full experiment checkpoints
@@ -37,15 +37,17 @@ from benchmarl.experiment import Experiment, ExperimentConfig
 from benchmarl.models import EngramConfig, GruConfig, MlpConfig
 
 
+DEFAULT_RUNS_DIR = (
+    Path(__file__).resolve().parents[1] / "outputs/ENN_single_agent_navigation/runs"
+)
+
+
 def parse_args():
     return build_parser().parse_args()
 
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--actor", choices=["enn", "gru"], default="enn")
-    p.add_argument("--seed", type=int, default=0)
-
     # Task
     p.add_argument("--n-static-obstacles", type=int, default=3)
     p.add_argument("--obstacle-radius", type=float, default=0.15)
@@ -93,8 +95,14 @@ def build_parser():
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--legacy-time-limit", action="store_true",
                    help="Use VMAS's original combined termination flag for ablations.")
+    add_model_and_training_args(p)
+    return p
 
-    # Actor (shared by ENN and GRU)
+
+def add_model_and_training_args(p):
+    # Actor
+    p.add_argument("--actor", choices=["enn", "gru", "mlp"], default="enn")
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--hidden-size", type=int, default=16)
     p.add_argument("--mlp-cells", type=int, nargs="*", default=[16, 16])
     # ENN only
@@ -146,11 +154,16 @@ def build_parser():
                         "All model/task flags are taken from the checkpoint.")
     p.add_argument("--loggers", nargs="*", default=["csv"])
     p.add_argument("--save-folder", default=None,
-                   help="Defaults to examples/outputs, next to this script.")
-    return p
+                   help="Override the default experiment output directory.")
 
 
 def make_actor_config(args):
+    if args.actor == "mlp":
+        return MlpConfig(
+            num_cells=args.mlp_cells,
+            layer_class=torch.nn.Linear,
+            activation_class=torch.nn.Tanh,
+        )
     mlp = dict(
         mlp_num_cells=args.mlp_cells,
         mlp_layer_class=torch.nn.Linear,
@@ -172,7 +185,8 @@ def make_actor_config(args):
         )
     return GruConfig(
         hidden_size=args.hidden_size, n_layers=1, bias=True, dropout=0.0,
-        compile=False, **mlp,
+        compile=False, replay_hidden_state=getattr(args, "replay_gru_hidden", False),
+        **mlp,
     )
 
 
@@ -188,11 +202,18 @@ def save_results(experiment, args):
                results_dir / "critic_state.pt")
 
     is_enn = isinstance(experiment.model_config, EngramConfig)
+    if is_enn:
+        actor = "enn"
+    elif isinstance(experiment.model_config, MlpConfig):
+        actor = "mlp"
+    else:
+        actor = "gru"
     summary = {
-        "actor": "enn" if is_enn else "gru",
+        "actor": actor,
+        "actor_parameters": sum(p.numel() for p in experiment.policy.parameters()),
         "alpha": experiment.model_config.scale_factor if is_enn else None,
         "seed": experiment.seed,
-        "source_checkpoint": args.from_checkpoint,
+        "source_checkpoint": args.from_checkpoint or getattr(args, "resume_checkpoint", None),
         "frames": experiment.total_frames,
         "iters": experiment.n_iters_performed,
         "last_collected_mean_return": experiment.mean_return,
@@ -264,7 +285,8 @@ def export_from_checkpoint(args):
         str(ckpt),
         # Don't append to the original csv logs; no periodic evaluation.
         experiment_patch={"loggers": [], "evaluation": False,
-                          "create_json": False, "render": False},
+                          "create_json": False, "render": False,
+                          "save_folder": str(ckpt.parents[2])},
     )
     print(f"loaded {ckpt.name} ({experiment.total_frames} frames) "
           f"folder={experiment.folder_name}")
@@ -300,7 +322,10 @@ def main(args=None):
         max_steps=args.max_steps,
         separate_time_limit=not args.legacy_time_limit,
     )
+    run_experiment(make_experiment(task, args), args)
 
+
+def make_experiment(task, args, keep_all_checkpoints=False, *, callbacks=None):
     cfg = ExperimentConfig.get_from_yaml()
     cfg.sampling_device = cfg.train_device = args.device
     cfg.max_n_frames = args.max_n_frames
@@ -316,10 +341,14 @@ def main(args=None):
     cfg.render = args.render
     cfg.checkpoint_interval = args.checkpoint_interval
     cfg.checkpoint_at_end = True
+    if keep_all_checkpoints:
+        cfg.keep_checkpoints_num = None
+    if getattr(args, "exclude_buffer_from_checkpoint", False):
+        cfg.exclude_buffer_from_checkpoint = True
     cfg.loggers = args.loggers
-    cfg.save_folder = args.save_folder or str(
-        Path(__file__).resolve().parent.parent / "outputs"
-    )
+    save_folder = Path(args.save_folder) if args.save_folder else DEFAULT_RUNS_DIR
+    save_folder.mkdir(parents=True, exist_ok=True)
+    cfg.save_folder = str(save_folder.resolve())
 
     critic = MlpConfig(
         num_cells=args.critic_cells,
@@ -330,14 +359,18 @@ def main(args=None):
     algorithm.action_smoothness_coef = args.action_smoothness_coef
     algorithm.action_smoothness_warmup_frames = args.action_smoothness_warmup_frames
     algorithm.action_smoothness_ramp_frames = args.action_smoothness_ramp_frames
-    experiment = Experiment(
+    return Experiment(
         task=task,
         algorithm_config=algorithm,
         model_config=make_actor_config(args),
         critic_model_config=critic,
         seed=args.seed,
         config=cfg,
+        callbacks=callbacks,
     )
+
+
+def run_experiment(experiment, args):
     print(f"actor={args.actor} alpha={args.alpha if args.actor == 'enn' else '-'} "
           f"folder={experiment.folder_name}")
     try:
