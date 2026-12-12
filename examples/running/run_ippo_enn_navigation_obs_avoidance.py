@@ -1,7 +1,8 @@
-"""IPPO training on ``navigation_obs_avoidance`` with an ENN, GRU or MLP actor.
+"""IPPO training on ``navigation_obs_avoidance`` with a selectable IPPO actor.
 
 The actor is selected with ``--actor``:
 
+* ``diff_han``  recurrent 9→12→4 HAN; train ABC, or ABCD with --han-d-scale 1
 * ``enn``  standard Engram Neural Network (``benchmarl.models.EngramConfig``)
 * ``gru``  BenchMARL GRU, same hidden size and MLP head
 * ``mlp``  feedforward BenchMARL MLP using ``--mlp-cells`` as hidden widths
@@ -34,7 +35,8 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 from benchmarl.algorithms import IppoConfig
 from benchmarl.environments import VmasTask
 from benchmarl.experiment import Experiment, ExperimentConfig
-from benchmarl.models import EngramConfig, GruConfig, MlpConfig
+from benchmarl.experiment.callback import Callback
+from benchmarl.models import DifferentiableHanConfig, EngramConfig, GruConfig, MlpConfig
 
 
 DEFAULT_RUNS_DIR = (
@@ -101,10 +103,12 @@ def build_parser():
 
 def add_model_and_training_args(p):
     # Actor
-    p.add_argument("--actor", choices=["enn", "gru", "mlp"], default="enn")
+    p.add_argument("--actor", choices=["enn", "gru", "mlp", "diff_han"], default="enn")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--hidden-size", type=int, default=16)
     p.add_argument("--mlp-cells", type=int, nargs="*", default=[16, 16])
+    p.add_argument("--han-d-scale", type=float, choices=[0.0, 1.0], default=0.0)
+    p.add_argument("--han-hidden-size", type=int, default=12)
     # ENN only
     p.add_argument("--memory-size", type=int, default=16)
     p.add_argument("--alpha", type=float, default=0.5,
@@ -158,6 +162,8 @@ def add_model_and_training_args(p):
 
 
 def make_actor_config(args):
+    if args.actor == "diff_han":
+        return DifferentiableHanConfig(hidden_size=args.han_hidden_size, d_scale=args.han_d_scale)
     if args.actor == "mlp":
         return MlpConfig(
             num_cells=args.mlp_cells,
@@ -204,6 +210,8 @@ def save_results(experiment, args):
     is_enn = isinstance(experiment.model_config, EngramConfig)
     if is_enn:
         actor = "enn"
+    elif isinstance(experiment.model_config, DifferentiableHanConfig):
+        actor = "diff_han"
     elif isinstance(experiment.model_config, MlpConfig):
         actor = "mlp"
     else:
@@ -370,7 +378,24 @@ def make_experiment(task, args, keep_all_checkpoints=False, *, callbacks=None):
     )
 
 
+class HanEpochMetrics(Callback):
+    """Record KL and clipping by PPO pass over the collected trajectories."""
+
+    def on_train_end(self, training_td, group):
+        passes = self.experiment.config.on_policy_n_minibatch_iters
+        metrics = {}
+        for key in ("kl_approx", "clip_fraction", "grad_norm_loss_objective"):
+            values = training_td[key].reshape(passes, -1).mean(1)
+            for epoch, value in enumerate(values, start=1):
+                metrics[f"train/{group}/pass_{epoch}/{key}"] = value.item()
+        self.experiment.logger.log(metrics, step=self.experiment.n_iters_performed)
+
+
 def run_experiment(experiment, args):
+    if isinstance(experiment.model_config, DifferentiableHanConfig):
+        metrics = HanEpochMetrics()
+        metrics.experiment = experiment
+        experiment.callbacks.append(metrics)
     print(f"actor={args.actor} alpha={args.alpha if args.actor == 'enn' else '-'} "
           f"folder={experiment.folder_name}")
     try:
