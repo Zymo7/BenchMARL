@@ -268,7 +268,7 @@ class Scenario(BaseScenario):
         released = self.tick >= self.release_step[:, self.agent_indices[agent.name]]
         agent.action.u = agent.action.u * released.unsqueeze(-1)
 
-    def post_step(self):
+d    def post_step(self):
         pos = torch.stack([agent.state.pos for agent in self.world.agents], dim=1)
         goals = torch.stack([goal.state.pos for goal in self.goals], dim=1)
         obstacles = torch.stack(

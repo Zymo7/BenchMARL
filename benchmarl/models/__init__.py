@@ -12,6 +12,7 @@ from .common import (
     SequenceModel,
     SequenceModelConfig,
 )
+from .diff_han import DifferentiableHan, DifferentiableHanConfig
 from .deepsets import Deepsets, DeepsetsConfig
 from .enn import EngramConfig, EngramModel
 from .gnn import Gnn, GnnConfig
@@ -25,6 +26,8 @@ from .mlp import Mlp, MlpConfig
 from .static_mlp import StaticMlpConfig, StaticMlpModel
 
 classes = [
+    "DifferentiableHan",
+    "DifferentiableHanConfig",
     "Hebbian",
     "HebbianConfig",
     "FullHebbianModel",
@@ -52,6 +55,7 @@ classes = [
 ]
 
 model_config_registry = {
+    "diff_han": DifferentiableHanConfig,
     "hebbian": HebbianConfig,
     "full_hebbian": FullHebbianConfig,
     "han": HanConfig,

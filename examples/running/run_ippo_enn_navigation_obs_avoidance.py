@@ -1,7 +1,8 @@
-"""IPPO training on ``navigation_obs_avoidance`` with an ENN, GRU or MLP actor.
+"""IPPO training on ``navigation_obs_avoidance`` with a selectable IPPO actor.
 
 The actor is selected with ``--actor``:
 
+* ``diff_han``  recurrent HAN with configurable obstacle observation; train ABC, or ABCD with --han-d-scale 1
 * ``enn``  standard Engram Neural Network (``benchmarl.models.EngramConfig``)
 * ``gru``  BenchMARL GRU, same hidden size and MLP head
 * ``mlp``  feedforward BenchMARL MLP using ``--mlp-cells`` as hidden widths
@@ -34,12 +35,38 @@ from torchrl.envs.utils import ExplorationType, set_exploration_type
 from benchmarl.algorithms import IppoConfig
 from benchmarl.environments import VmasTask
 from benchmarl.experiment import Experiment, ExperimentConfig
-from benchmarl.models import EngramConfig, GruConfig, MlpConfig
+from benchmarl.experiment.callback import Callback
+from benchmarl.models import DifferentiableHanConfig, EngramConfig, GruConfig, MlpConfig
 
 
 DEFAULT_RUNS_DIR = (
     Path(__file__).resolve().parents[1] / "outputs/ENN_single_agent_navigation/runs"
 )
+
+
+LIDAR_REWARDS = dict(
+    agent_collision_penalty=-0.1,
+    obstacle_proximity_penalty=-0.01,
+    obstacle_safety_distance=0.3,
+    goal_bonus_mode="one_time",
+    final_reward=1.0,
+)
+LEGACY_NAV_REWARDS = dict(
+    agent_collision_penalty=-1.0,
+    obstacle_proximity_penalty=0.0,
+    obstacle_safety_distance=0.3,
+    goal_bonus_mode="per_step",
+    final_reward=0.01,
+)
+
+
+def resolve_navigation_defaults(args):
+    if args.obs_mode is None:
+        args.obs_mode = "lidar" if args.actor == "diff_han" else "nearest"
+    rewards = LIDAR_REWARDS if args.obs_mode == "lidar" or args.actor == "diff_han" else LEGACY_NAV_REWARDS
+    for key, value in rewards.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
 
 
 def parse_args():
@@ -54,12 +81,12 @@ def build_parser():
     p.add_argument("--agent-radius", type=float, default=0.10)
     p.add_argument("--obstacle-sense-range", type=float, default=0.6)
     p.add_argument("--obs-mode", choices=["nearest", "nearest_k", "lidar"],
-                   default="nearest",
+                   default=None,
                    help="'nearest': only the closest obstacle (9-dim obs, the "
                         "vector jumps when the closest one changes). "
                         "'nearest_k': the k closest obstacles in stable "
                         "distance order (6+3k dims, no jumps). "
-                        "'lidar': 360-degree obstacle lidar (6+n_rays dims).")
+                        "'lidar': 360-degree obstacle lidar (6+n_rays dims). HAN defaults to lidar.")
     p.add_argument("--n-lidar-rays", type=int, default=16,
                    help="Lidar rays in --obs-mode lidar. 16 never misses a "
                         "0.15-radius obstacle inside a 0.6 range.")
@@ -70,26 +97,26 @@ def build_parser():
                         "swap slots in nearest_k mode.")
     p.add_argument("--nearest-k", type=int, default=3,
                    help="Number of obstacle slots in --obs-mode nearest_k.")
-    p.add_argument("--agent-collision-penalty", type=float, default=-1.0,
+    p.add_argument("--agent-collision-penalty", type=float, default=None,
                    help="Reward per step while touching an obstacle. "
                         "-1.0 makes any exploration noise very expensive and "
                         "pushes the agent toward standing still; -0.05..-0.2 "
                         "trains much better.")
-    p.add_argument("--obstacle-proximity-penalty", type=float, default=0.0,
+    p.add_argument("--obstacle-proximity-penalty", type=float, default=None,
                    help="Continuous penalty at contact, ramping linearly to 0 "
                         "at --obstacle-safety-distance surface clearance. "
                         "Gives a gradient before the agent actually hits. "
                         "0 disables. E.g. -0.05 with safety 0.3.")
-    p.add_argument("--obstacle-safety-distance", type=float, default=0.3,
+    p.add_argument("--obstacle-safety-distance", type=float, default=None,
                    help="Surface clearance where the proximity penalty "
                         "reaches zero (only used when the proximity penalty "
                         "is non-zero).")
     p.add_argument("--goal-bonus-mode", choices=["one_time", "per_step"],
-                   default="per_step",
+                   default=None,
                    help="'one_time' pays --final-reward exactly once on the "
                         "arrival step; 'per_step' pays it every step on the "
                         "goal (original behaviour).")
-    p.add_argument("--final-reward", type=float, default=0.01,
+    p.add_argument("--final-reward", type=float, default=None,
                    help="Goal bonus. With --goal-bonus-mode one_time use a "
                         "large value (e.g. 1.0); with per_step keep it small.")
     p.add_argument("--max-steps", type=int, default=200)
@@ -101,10 +128,14 @@ def build_parser():
 
 def add_model_and_training_args(p):
     # Actor
-    p.add_argument("--actor", choices=["enn", "gru", "mlp"], default="enn")
+    p.add_argument("--actor", choices=["enn", "gru", "mlp", "diff_han"], default="enn")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--hidden-size", type=int, default=16)
     p.add_argument("--mlp-cells", type=int, nargs="*", default=[16, 16])
+    p.add_argument("--han-base-mode", choices=["legacy", "static", "residual"], default="legacy",
+                   help="Fixed random initial weights, trainable static weights, or trainable base with fast weights.")
+    p.add_argument("--han-d-scale", type=float, choices=[0.0, 1.0], default=0.0)
+    p.add_argument("--han-hidden-size", type=int, default=12)
     # ENN only
     p.add_argument("--memory-size", type=int, default=16)
     p.add_argument("--alpha", type=float, default=0.5,
@@ -158,6 +189,15 @@ def add_model_and_training_args(p):
 
 
 def make_actor_config(args):
+    if args.actor == "diff_han":
+        mode = args.obs_mode or "lidar"
+        slots = min(args.nearest_k, args.n_static_obstacles)
+        input_size = {"nearest": 9, "nearest_k": 6 + 3 * slots,
+                      "lidar": 6 + args.n_lidar_rays}[mode]
+        return DifferentiableHanConfig(
+            hidden_size=args.han_hidden_size, d_scale=args.han_d_scale,
+            input_size=input_size, base_mode=args.han_base_mode,
+        )
     if args.actor == "mlp":
         return MlpConfig(
             num_cells=args.mlp_cells,
@@ -204,6 +244,8 @@ def save_results(experiment, args):
     is_enn = isinstance(experiment.model_config, EngramConfig)
     if is_enn:
         actor = "enn"
+    elif isinstance(experiment.model_config, DifferentiableHanConfig):
+        actor = "diff_han"
     elif isinstance(experiment.model_config, MlpConfig):
         actor = "mlp"
     else:
@@ -303,6 +345,11 @@ def main(args=None):
         export_from_checkpoint(args)
         return
 
+    run_experiment(make_experiment(make_task(args), args), args)
+
+
+def make_task(args):
+    resolve_navigation_defaults(args)
     task = VmasTask.NAVIGATION_OBS_AVOIDANCE.get_from_yaml()
     task.config.update(
         n_static_obstacles=args.n_static_obstacles,
@@ -322,7 +369,7 @@ def main(args=None):
         max_steps=args.max_steps,
         separate_time_limit=not args.legacy_time_limit,
     )
-    run_experiment(make_experiment(task, args), args)
+    return task
 
 
 def make_experiment(task, args, keep_all_checkpoints=False, *, callbacks=None):
@@ -370,7 +417,24 @@ def make_experiment(task, args, keep_all_checkpoints=False, *, callbacks=None):
     )
 
 
+class HanEpochMetrics(Callback):
+    """Record KL and clipping by PPO pass over the collected trajectories."""
+
+    def on_train_end(self, training_td, group):
+        passes = self.experiment.config.on_policy_n_minibatch_iters
+        metrics = {}
+        for key in ("kl_approx", "clip_fraction", "grad_norm_loss_objective"):
+            values = training_td[key].reshape(passes, -1).mean(1)
+            for epoch, value in enumerate(values, start=1):
+                metrics[f"train/{group}/pass_{epoch}/{key}"] = value.item()
+        self.experiment.logger.log(metrics, step=self.experiment.n_iters_performed)
+
+
 def run_experiment(experiment, args):
+    if isinstance(experiment.model_config, DifferentiableHanConfig):
+        metrics = HanEpochMetrics()
+        metrics.experiment = experiment
+        experiment.callbacks.append(metrics)
     print(f"actor={args.actor} alpha={args.alpha if args.actor == 'enn' else '-'} "
           f"folder={experiment.folder_name}")
     try:
