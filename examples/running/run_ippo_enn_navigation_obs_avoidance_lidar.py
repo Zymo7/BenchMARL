@@ -15,7 +15,7 @@ The defaults use weak obstacle penalties and a one-time goal bonus.
 Use ``--minibatch-iters 5`` for the lower-update comparison and
 ``--action-smoothness-coef 0.01`` to add action regularization after warm-up.
 """
-from run_ippo_enn_navigation_obs_avoidance import build_parser, main
+from run_ippo_enn_navigation_obs_avoidance import LIDAR_REWARDS, build_parser, main
 
 
 def parse_args():
@@ -23,10 +23,7 @@ def parse_args():
     p.description = __doc__.splitlines()[0]
     p.set_defaults(
         obs_mode="lidar",
-        agent_collision_penalty=-0.1,
-        obstacle_proximity_penalty=-0.01,
-        goal_bonus_mode="one_time",
-        final_reward=1.0,
+        **LIDAR_REWARDS,
         lr=1e-4,
         hidden_size=32,
         mlp_cells=[32, 32],

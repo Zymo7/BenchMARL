@@ -33,6 +33,13 @@ class VmasClass(TaskClass):
                 from ._multi_navigation_scenario import Scenario
 
                 scenario = Scenario()
+            elif scenario == "general_navigation":
+                if config.get("universal", False):
+                    from ._universal_navigation import Scenario
+                else:
+                    from ._general_navigation import Scenario
+
+                scenario = Scenario()
             elif scenario == "swarm_navigation":
                 from ._swarm_navigation_scenario import Scenario, SwarmStepCounter
 
@@ -113,6 +120,7 @@ class VmasTask(Task):
     NAVIGATION_DYNAMIC_OBS = None
     NAVIGATION_OBS_AVOIDANCE = None
     MULTI_NAVIGATION_OBS_AVOIDANCE = None
+    GENERAL_NAVIGATION = None
     SWARM_NAVIGATION = None
     NAVIGATION_STATIC_DYNAMIC_OBS = None
     TRANSPORT = None

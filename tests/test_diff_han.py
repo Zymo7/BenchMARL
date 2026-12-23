@@ -114,15 +114,17 @@ def test_replay_isolation_and_partial_window():
             torch.testing.assert_close(out, expected[env : env + 1, start:])
 
 
-def test_ippo_real_collector_replay_and_checkpoint(tmp_path):
+@pytest.mark.parametrize("mode,base_mode", [("nearest", "legacy"), ("lidar", "residual")])
+def test_ippo_real_collector_replay_and_checkpoint(tmp_path, mode, base_mode):
     from examples.running import run_ippo_enn_navigation_obs_avoidance as nav
     from benchmarl.experiment import Experiment
-    from benchmarl.environments import VmasTask
 
     args = nav.build_parser().parse_args(
         [
             "--actor",
             "diff_han",
+            "--obs-mode", mode,
+            "--han-base-mode", base_mode,
             "--han-d-scale",
             "1",
             "--frames-per-batch",
@@ -146,7 +148,7 @@ def test_ippo_real_collector_replay_and_checkpoint(tmp_path):
             str(tmp_path),
         ]
     )
-    task = VmasTask.NAVIGATION_OBS_AVOIDANCE.get_from_yaml()
+    task = nav.make_task(args)
     exp = nav.make_experiment(task, args)
     try:
         batch = next(iter(exp.collector))
@@ -161,11 +163,13 @@ def test_ippo_real_collector_replay_and_checkpoint(tmp_path):
         torch.testing.assert_close(
             new_log.reshape_as(old_log), old_log, atol=1e-4, rtol=0
         )
+        assert sample["agents", "observation"].shape[-1] == (22 if mode == "lidar" else 9)
+        assert task.config["obstacle_proximity_penalty"] == -0.01
         params = exp.losses["agents"].actor_network_params
         before = {k: v.detach().clone() for k, v in params.items(True, True)}
         exp._optimizer_loop("agents")
         for k, v in params.items(True, True):
-            if k[-1] in "ABCD":
+            if k[-1] in ("A", "B", "C", "D", "base"):
                 assert not torch.equal(v, before[k])
             if k[-1] == "initial":
                 torch.testing.assert_close(v, before[k], atol=0, rtol=0)

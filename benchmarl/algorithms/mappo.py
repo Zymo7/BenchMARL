@@ -22,6 +22,7 @@ from torchrl.modules import (
 from torchrl.objectives import ClipPPOLoss, LossModule, ValueEstimators
 
 from benchmarl.algorithms.common import Algorithm, AlgorithmConfig
+from benchmarl.algorithms.ippo import CensoredTanhNormal
 from benchmarl.models.common import ModelConfig
 
 
@@ -57,10 +58,12 @@ class Mappo(Algorithm):
         scale_mapping: str,
         use_tanh_normal: bool,
         minibatch_advantage: bool,
+        censor_tanh: bool = False,
         **kwargs
     ):
         super().__init__(**kwargs)
 
+        self.censor_tanh = censor_tanh
         self.share_param_critic = share_param_critic
         self.clip_epsilon = clip_epsilon
         self.entropy_coef = entropy_coef
@@ -158,7 +161,7 @@ class Mappo(Algorithm):
                 in_keys=[(group, "loc"), (group, "scale")],
                 out_keys=[(group, "action")],
                 distribution_class=(
-                    IndependentNormal if not self.use_tanh_normal else TanhNormal
+                    IndependentNormal if not self.use_tanh_normal else (CensoredTanhNormal if self.censor_tanh else TanhNormal)
                 ),
                 distribution_kwargs=(
                     {
@@ -332,6 +335,7 @@ class MappoConfig(AlgorithmConfig):
     scale_mapping: str = MISSING
     use_tanh_normal: bool = MISSING
     minibatch_advantage: bool = MISSING
+    censor_tanh: bool = False
 
     @staticmethod
     def associated_class() -> Type[Algorithm]:

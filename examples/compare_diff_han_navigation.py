@@ -1,13 +1,7 @@
-"""PPO navigation comparison: 3 seeds x 2 training tasks x 3 actors.
+"""Compare static and ABCD-residual PPO policies on single-agent navigation.
 
-Train the full 3M-frame matrix and evaluate 256 layouts per category:
-    python examples/compare_diff_han_navigation.py --jobs 2
-
-Run one 120k-frame pilot:
-    python examples/compare_diff_han_navigation.py --case abc 0 0 --frames 120000
-
-With the same output directory, a full run resumes saved checkpoints, including
-the pilot, and skips completed evaluations. Frame budgets are per training run.
+Default: run the two matched LiDAR models, training seed 0 and three obstacles.
+Use --case to run an individual model, e.g. --case residual 3 0.
 """
 
 import argparse
@@ -15,11 +9,24 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-from statistics import mean
 import subprocess
 import sys
 
+from compare_navigation_moving_obstacle import CLEARANCE
+
 ROOT = Path(__file__).resolve().parents[1]
+VARIANTS = ("static", "residual", "abc", "abcd", "mlp")
+
+
+def observation_options(args):
+    return [
+        "--obs-mode", args.obs_mode, "--n-lidar-rays", str(args.n_lidar_rays),
+        "--nearest-k", str(args.nearest_k),
+    ]
+
+
+def report_name(args):
+    return f"evaluation_{args.frames}_{args.count}_s{args.test_seed}_gap{args.endpoint_clearance:g}.json"
 
 
 def last_checkpoint(folder):
@@ -42,12 +49,17 @@ def run_case(args):
     actor = "mlp" if variant == "mlp" else "diff_han"
     folder = args.output / f"{variant}_obs{obstacles}_s{seed}"
     folder.mkdir(parents=True, exist_ok=True)
-    options = nav.build_parser().parse_args(
+    parser = nav.build_parser()
+    parser.set_defaults(**nav.LIDAR_REWARDS)
+    options = parser.parse_args(
         [
             "--actor",
             actor,
             "--han-d-scale",
-            str(int(variant == "abcd")),
+            str(int(variant in ("abcd", "residual"))),
+            "--han-base-mode",
+            variant if variant in ("static", "residual") else "legacy",
+            *observation_options(args),
             "--mlp-cells",
             "12",
             "--seed",
@@ -61,24 +73,17 @@ def run_case(args):
             "--checkpoint-interval",
             str(min(120000, args.frames)),
             "--no-evaluation",
-            "--goal-bonus-mode",
-            "one_time",
-            "--final-reward",
-            "1",
-            "--agent-collision-penalty",
-            "-0.1",
             "--no-final-videos",
             "--save-folder",
             str(folder),
         ]
     )
     options.exclude_buffer_from_checkpoint = True
+    task = nav.make_task(options)
     ckpt = last_checkpoint(folder)
-    if ckpt is None and args.pilot_checkpoint and args.case == ["abc", "0", "0"]:
-        ckpt = args.pilot_checkpoint
     if ckpt is None:
         nav.main(options)
-    elif frames_at(ckpt) < args.frames:
+    else:
         options.resume_checkpoint = str(ckpt)
         exp = Experiment.reload_from_file(
             str(ckpt),
@@ -91,20 +96,28 @@ def run_case(args):
         )
         if (
             exp.seed != int(seed)
-            or exp.task.config["n_static_obstacles"] != int(obstacles)
+            or exp.task.config != task.config
             or exp.model_config != nav.make_actor_config(options)
         ):
             exp.close()
             raise ValueError(f"{ckpt} does not match case {args.case}")
-        nav.run_experiment(exp, options)
+        try:
+            if frames_at(ckpt) < args.frames:
+                nav.run_experiment(exp, options)
+        finally:
+            exp.close()
     ckpt = last_checkpoint(folder) or ckpt
     if ckpt is None or frames_at(ckpt) != args.frames:
         raise RuntimeError(f"Expected a {args.frames}-frame checkpoint in {folder}")
-    report = folder / f"evaluation_{args.frames}_{args.count}.json"
+    report = folder / report_name(args)
     if not report.exists():
-        scores = evaluate(ckpt, args.count)
+        scores = evaluate(ckpt, args.count, args.test_seed, args.endpoint_clearance)
         tmp = report.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(checkpoint=str(ckpt), scores=scores), indent=2))
+        tmp.write_text(json.dumps(dict(
+            checkpoint=str(ckpt), test_seed=args.test_seed,
+            endpoint_clearance=args.endpoint_clearance, task=task.config,
+            scores=scores,
+        ), indent=2))
         tmp.replace(report)
     return report
 
@@ -119,24 +132,32 @@ def main():
     p.add_argument("--frames", type=int, default=3_000_000)
     p.add_argument("--count", type=int, default=256)
     p.add_argument("--jobs", type=int, default=2)
-    p.add_argument("--pilot-checkpoint", type=Path)
+    p.add_argument("--obs-mode", choices=["lidar", "nearest", "nearest_k"], default="lidar")
+    p.add_argument("--n-lidar-rays", type=int, default=16)
+    p.add_argument("--nearest-k", type=int, default=3)
+    p.add_argument("--test-seed", type=int, default=20261211)
+    p.add_argument("--endpoint-clearance", type=float, default=CLEARANCE)
     p.add_argument("--case", nargs=3, metavar=("VARIANT", "N_OBSTACLES", "SEED"))
     args = p.parse_args()
-    args.output = args.output.resolve()
+    sensor_tag = {
+        "lidar": f"lidar{args.n_lidar_rays}",
+        "nearest": "nearest",
+        "nearest_k": f"nearest_k{args.nearest_k}",
+    }[args.obs_mode]
+    args.output = args.output.resolve() / f"{sensor_tag}_enn_reward"
     if args.frames <= 0 or args.frames % 6000:
         p.error("--frames must be a positive multiple of 6000")
+    if min(args.n_lidar_rays, args.nearest_k, args.count, args.jobs) <= 0:
+        p.error("ray count, nearest-k, layout count and jobs must be positive")
+    if not 0 <= args.endpoint_clearance < float("inf"):
+        p.error("endpoint clearance must be finite and nonnegative")
     if args.case:
-        if args.case[0] not in ("abc", "abcd", "mlp") or args.case[1] not in ("0", "3"):
-            p.error("expected abc/abcd/mlp and 0/3 obstacles")
+        if args.case[0] not in VARIANTS or args.case[1] not in ("0", "3"):
+            p.error("expected static/residual/abc/abcd/mlp and 0/3 obstacles")
         print(run_case(args))
         return
     args.output.mkdir(parents=True, exist_ok=True)
-    cases = [
-        (v, str(o), str(s))
-        for s in range(3)
-        for o in (0, 3)
-        for v in ("mlp", "abc", "abcd")
-    ]
+    cases = [(variant, "3", "0") for variant in ("static", "residual")]
 
     def worker(case):
         v, o, s = case
@@ -148,16 +169,15 @@ def main():
             "--case",
             *case,
             "--output",
-            str(args.output),
+            str(args.output.parent),
+            *observation_options(args),
+            "--test-seed", str(args.test_seed),
+            "--endpoint-clearance", str(args.endpoint_clearance),
             "--frames",
             str(args.frames),
             "--count",
             str(args.count),
         ]
-        if args.pilot_checkpoint:
-            cmd.extend(
-                ["--pilot-checkpoint", str(args.pilot_checkpoint.resolve(strict=True))]
-            )
         with (args.output / f"{name}.log").open("a") as log:
             subprocess.run(
                 cmd,
@@ -166,7 +186,7 @@ def main():
                 check=True,
                 env={**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
             )
-        report = args.output / name / f"evaluation_{args.frames}_{args.count}.json"
+        report = args.output / name / report_name(args)
         return name, json.loads(report.read_text())
 
     rows = {}
@@ -174,28 +194,8 @@ def main():
         for name, result in pool.map(worker, cases):
             rows[name] = result
             print(f"Finished {name}", flush=True)
-    summary = {}
-    for v in ("mlp", "abc", "abcd"):
-        for o in (0, 3):
-            runs = [rows[f"{v}_obs{o}_s{s}"]["scores"] for s in range(3)]
-            averages = {}
-            for layout, modes in runs[0].items():
-                averages[layout] = {}
-                for mode in modes:
-                    scores = {}
-                    for metric in (
-                        "safe_arrival",
-                        "collision",
-                        "timeout",
-                        "success_steps",
-                    ):
-                        values = [run[layout][mode][metric] for run in runs]
-                        available = [value for value in values if value is not None]
-                        scores[metric] = mean(available) if available else None
-                    averages[layout][mode] = scores
-            summary[f"{v}_obs{o}"] = averages
-    (args.output / "comparison.json").write_text(
-        json.dumps(dict(rows=rows, summary=summary), indent=2)
+    (args.output / f"comparison_{report_name(args)}").write_text(
+        json.dumps(rows, indent=2)
     )
 
 
