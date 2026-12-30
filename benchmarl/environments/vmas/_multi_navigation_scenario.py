@@ -19,7 +19,13 @@ from .multi_navigation_obs_avoidance import (
 )
 
 
+PAIR_LAYOUTS = ("open", "gate", "history", "blocked")
+
+
 class Scenario(BaseScenario):
+    world_type = World
+    supported_counts = (2, 4)
+    obstacle_count = 3
     agent_radius = 0.10
     obstacle_radius = 0.15
     goal_radius = 0.10
@@ -48,9 +54,19 @@ class Scenario(BaseScenario):
         self.obstacle_proximity_penalty = kwargs.pop(
             "obstacle_proximity_penalty", -0.01
         )
+        self.gate_jitter = kwargs.pop("gate_jitter", False)
+        self.pair_reward = kwargs.pop("pair_reward", "r0")
+        if self.pair_reward not in ("r0", "r1", "r2", "r3", "r4", "r5"):
+            raise ValueError("Unknown pair reward")
+        if self.pair_reward != "r0" and (
+            self.layout not in PAIR_LAYOUTS or self.goal_completion != "individual"
+        ):
+            raise ValueError(
+                "Pair rewards require a pair layout and individual completion"
+            )
         ScenarioUtils.check_kwargs_consumed(kwargs)
-        if self.n_agents not in (2, 4):
-            raise ValueError("This intersection supports 2 or 4 agents.")
+        if self.n_agents not in self.supported_counts:
+            raise ValueError(f"Supported agent counts: {self.supported_counts}")
         if self.lidar_mode not in OBSERVATION_SIZES:
             raise ValueError(f"Unknown lidar mode {self.lidar_mode!r}.")
         if self.scenario_preset not in SCENARIO_PRESETS:
@@ -62,11 +78,11 @@ class Scenario(BaseScenario):
         if not self.lidar_range > 0:
             raise ValueError("lidar_range must be positive.")
 
-        world = World(
+        world = self.world_type(
             batch_dim,
             device,
-            x_semidim=1.65,
-            y_semidim=1.65,
+            x_semidim=getattr(self, "arena_radius", 1.65),
+            y_semidim=getattr(self, "arena_radius", 1.65),
             substeps=5,
             dt=self.dt,
             collision_force=500,
@@ -82,7 +98,9 @@ class Scenario(BaseScenario):
             return entity.name.startswith("obstacle_")
 
         def dynamic_entity(entity):
-            return isinstance(entity, Agent) or entity.name == "blocker"
+            return isinstance(entity, Agent) or (
+                self.lidar_mode != "peer" and entity.name == "blocker"
+            )
 
         def all_obstacles(entity):
             return static_entity(entity) or dynamic_entity(entity)
@@ -106,7 +124,7 @@ class Scenario(BaseScenario):
             agent = Agent(
                 name=f"agent_{index}",
                 collide=True,
-                color=colors[index],
+                color=colors[index % len(colors)],
                 shape=Sphere(self.agent_radius),
                 dynamics=Holonomic(),
                 sensors=sensors,
@@ -115,7 +133,7 @@ class Scenario(BaseScenario):
                 name=f"goal_{index}",
                 collide=False,
                 movable=False,
-                color=colors[index],
+                color=colors[index % len(colors)],
                 shape=Sphere(self.goal_radius),
             )
             world.add_agent(agent)
@@ -124,13 +142,15 @@ class Scenario(BaseScenario):
             self.agent_indices[agent.name] = index
 
         self.obstacles = []
-        for index in range(3):
+        for index in range(self.obstacle_count):
             obstacle = Landmark(
                 name=f"obstacle_{index}",
                 collide=True,
                 movable=False,
                 color=Color.RED,
-                shape=Sphere(self.obstacle_radius),
+                shape=Sphere(
+                    0.85 if self.layout in PAIR_LAYOUTS else self.obstacle_radius
+                ),
             )
             world.add_landmark(obstacle)
             self.obstacles.append(obstacle)
@@ -145,6 +165,10 @@ class Scenario(BaseScenario):
         world.add_landmark(self.blocker)
 
         self.tick = torch.zeros(batch_dim, dtype=torch.long, device=device)
+        if self.pair_reward in ("r4", "r5"):
+            self.conflict_steps = torch.zeros_like(self.tick)
+            self.conflict_positions = torch.zeros(batch_dim, 16, 2, 2, device=device)
+        self.crossed = torch.zeros_like(self.tick, dtype=torch.bool)
         self.mask_start = torch.zeros_like(self.tick)
         self.mask_length = torch.zeros_like(self.tick)
         self.layout_index = torch.zeros_like(self.tick)
@@ -171,7 +195,11 @@ class Scenario(BaseScenario):
         return world
 
     def set_layout(self, layout):
-        if layout not in (*LAYOUTS, "mixed"):
+        if (layout in PAIR_LAYOUTS) != (self.layout in PAIR_LAYOUTS):
+            raise ValueError("Rebuild world when changing obstacle geometry")
+        if layout in PAIR_LAYOUTS and (self.n_agents != 2 or self.lidar_mode != "peer"):
+            raise ValueError("Pair layouts require two agents and peer LiDAR")
+        if layout not in (*LAYOUTS, *PAIR_LAYOUTS, "mixed"):
             raise ValueError(f"Unknown navigation layout {layout!r}.")
         self.layout = layout
 
@@ -179,6 +207,9 @@ class Scenario(BaseScenario):
         rows = slice(None) if env_index is None else slice(env_index, env_index + 1)
         batch = self.tick[rows].numel()
         device = self.world.device
+        if self.layout in PAIR_LAYOUTS:
+            self._reset_pair(rows, batch, env_index)
+            return
         turns = torch.randint(4, (batch,), device=device)
         rotations = self.rotation.new_tensor(
             [[[1, 0], [0, 1]], [[0, -1], [1, 0]], [[-1, 0], [0, -1]], [[0, 1], [-1, 0]]]
@@ -223,6 +254,45 @@ class Scenario(BaseScenario):
             self.mask_rays[rows] = (offset >= -((width - 1) // 2)) & (
                 offset <= width // 2
             )
+        self._place(rows, env_index, starts, goals, obstacles)
+
+    def _reset_pair(self, rows, batch, env_index):
+        self.tick[rows] = 0
+        if self.pair_reward in ("r4", "r5"):
+            self.conflict_steps[rows] = 0
+            self.conflict_positions[rows] = 0
+        self.crossed[rows] = False
+        self.release_step[rows] = 0
+        self.layout_index[rows] = 0
+        self.mask_start[rows] = 4
+        self.mask_length[rows] = 8
+        self.motion_sign[rows] = (
+            torch.randint(2, (batch,), device=self.tick.device) * 2 - 1
+        )
+        depth = {"history": 0.38, "blocked": 0.14}.get(self.layout, 1.12)
+        starts = self.rotation.new_tensor([[-depth, 0], [depth, 0]]).repeat(batch, 1, 1)
+        if self.layout == "history":
+            # The priority agent approaches, the other backs up to the same
+            # decision geometry. Both are stationary at the end of the cue.
+            starts[:, :, 0] -= self.motion_sign[rows, None] * starts.new_tensor(
+                [0.06, 0.04]
+            )
+            self.release_step[rows] = 4
+        else:
+            starts[:, :, 0] += 0.02 * self.motion_sign[rows, None]
+        goals = self.rotation.new_tensor([[1.3, 0], [-1.3, 0]]).expand_as(starts)
+        if self.gate_jitter and self.layout == "gate":
+            starts += (torch.rand_like(starts) * 2 - 1) * 0.08
+            goals = goals + (torch.rand_like(goals) * 2 - 1) * 0.075
+        # 0.32 opening for diameter 0.20. The discs extend beyond world bounds.
+        obstacles = self.rotation.new_tensor([[0, 1.01], [0, -1.01], [5, -5]]).repeat(
+            batch, 1, 1
+        )
+        if self.layout == "open":
+            obstacles[:, :2, 0] = 5
+        self._place(rows, env_index, starts, goals, obstacles)
+
+    def _place(self, rows, env_index, starts, goals, obstacles):
         for entities, positions in (
             (self.world.agents, starts),
             (self.goals, goals),
@@ -268,7 +338,15 @@ class Scenario(BaseScenario):
         released = self.tick >= self.release_step[:, self.agent_indices[agent.name]]
         agent.action.u = agent.action.u * released.unsqueeze(-1)
 
-d    def post_step(self):
+    def post_step(self):
+        if self.layout == "history":
+            cue = self.tick <= 4
+            for i, agent in enumerate(self.world.agents):
+                x = (2 * i - 1) * 0.38 - (0.015, 0.010)[i] * (
+                    4 - self.tick
+                ) * self.motion_sign
+                agent.state.pos[cue, 0] = x[cue]
+                agent.state.vel[cue] = 0
         pos = torch.stack([agent.state.pos for agent in self.world.agents], dim=1)
         goals = torch.stack([goal.state.pos for goal in self.goals], dim=1)
         obstacles = torch.stack(
@@ -279,7 +357,8 @@ d    def post_step(self):
         progress = self.goal_distance - goal_distance
         if self.goal_completion == "individual":
             progress = progress.masked_fill(self.goal_reached, 0)
-        self.goal_bonus = self.final_reward * (self.on_goal & ~self.goal_reached)
+        newly_arrived = self.on_goal & ~self.goal_reached
+        self.goal_bonus = self.final_reward * newly_arrived
         self.goal_reached |= self.on_goal
 
         peer_clearance = torch.cdist(pos, pos) - 2 * self.agent_radius
@@ -294,16 +373,65 @@ d    def post_step(self):
         contact = self.peer_contact | self.obstacle_contact
         first_contact = contact & ~self.had_contact
         self.had_contact |= contact
-        nearest = torch.minimum(peer_clearance, obstacle_clearance)
-        proximity = (1 - nearest / self.safety_distance).clamp(0, 1)
+        if self.pair_reward == "r0":
+            nearest = torch.minimum(peer_clearance, obstacle_clearance)
+            proximity = self.obstacle_proximity_penalty * (
+                1 - nearest / self.safety_distance
+            ).clamp(0, 1)
+        else:
+            proximity = -0.01 * (
+                (1 - peer_clearance / 0.10).clamp(0, 1)
+                + (1 - obstacle_clearance / 0.04).clamp(0, 1)
+            )
+        if self.pair_reward in ("r2", "r3", "r4", "r5"):
+            progress = 0.5 * (progress + progress.mean(dim=1, keepdim=True))
+            success = (
+                self.goal_reached.all(1)
+                & newly_arrived.any(1)
+                & ~self.had_contact.any(1)
+            )
+            progress += 3.0 * success[:, None]
         self.step_reward = (
             progress
             + self.goal_bonus
             + self.agent_collision_penalty * self.peer_contact
             + self.obstacle_collision_penalty * self.obstacle_contact
             + self.first_contact_penalty * first_contact
-            + self.obstacle_proximity_penalty * proximity
+            + proximity
         )
+        if self.pair_reward == "r5":
+            # The 1.0-radius goal region lies entirely beyond the gate for
+            # both training and held-out goals. Clipping both endpoints avoids
+            # a jump at entry and charges for moving away before arrival.
+            approach = self.goal_distance.clamp_max(1.0) - goal_distance.clamp_max(1.0)
+            self.step_reward += approach.masked_fill(
+                self.goal_reached & ~newly_arrived, 0
+            )
+        if self.pair_reward in ("r3", "r4", "r5"):
+            self.step_reward -= 0.002
+        if self.pair_reward in ("r4", "r5"):
+            # Exempt purposeful retreat as well as forward movement.
+            conflict = (
+                (pos.norm(dim=-1) < 0.45).all(1)
+                & ((pos[:, 0] - pos[:, 1]).norm(dim=-1) < 0.45)
+                & ~self.goal_reached.any(1)
+            )
+            self.conflict_steps = (self.conflict_steps + 1) * conflict
+            self.conflict_positions = self.conflict_positions.roll(-1, dims=1)
+            self.conflict_positions[:, -1] = pos
+            stationary = (
+                (pos - self.conflict_positions[:, 0]).norm(dim=-1) < 0.05
+            ).all(1)
+            self.step_reward -= (
+                0.01 * ((self.conflict_steps >= 16) & stationary)[:, None]
+            )
+        if self.layout == "history":
+            # Shared one-off order reward. Never expose priority in the observation.
+            left, right = pos[:, 0, 0] >= 0, pos[:, 1, 0] <= 0
+            correct = torch.where(self.motion_sign > 0, left, right) & (left ^ right)
+            first = (left | right) & ~self.crossed
+            self.step_reward += (first * (correct.float() - 0.5))[:, None]
+            self.crossed |= first
         self.goal_distance = goal_distance
 
     def observation(self, agent):
@@ -322,6 +450,13 @@ d    def post_step(self):
             missing = blind & self.mask_rays[:, self.agent_indices[agent.name]]
             return torch.cat((*prefix, scans[0].masked_fill(missing, -1)), dim=-1)
         static, dynamic = scans
+        if self.lidar_mode == "peer":
+            if self.layout == "history":
+                blind = ((self.tick >= 4) & (self.tick < 12)).unsqueeze(-1)
+            visible = (dynamic > static) & ~blind
+            return torch.cat(
+                (*prefix, static, dynamic.masked_fill(~visible, 0)), dim=-1
+            )
         return torch.cat(
             (*prefix, static, dynamic.masked_fill(blind, 0), (~blind).to(static.dtype)),
             dim=-1,

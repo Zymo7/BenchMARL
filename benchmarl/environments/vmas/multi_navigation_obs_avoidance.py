@@ -3,7 +3,11 @@ from dataclasses import dataclass
 
 LAYOUTS = ("static", "visible", "occluded")
 LIDAR_RAYS = 16
-OBSERVATION_SIZES = {"single": 4 + LIDAR_RAYS, "dual": 5 + 2 * LIDAR_RAYS}
+OBSERVATION_SIZES = {
+    "single": 4 + LIDAR_RAYS,
+    "peer": 4 + 2 * LIDAR_RAYS,
+    "dual": 5 + 2 * LIDAR_RAYS,
+}
 GOAL_COMPLETIONS = ("individual", "simultaneous")
 
 
@@ -64,3 +68,5 @@ class TaskConfig:
     obstacle_collision_penalty: float = -0.1
     obstacle_proximity_penalty: float = -0.025
     first_contact_penalty: float = -0.2
+    pair_reward: str = "r0"
+    gate_jitter: bool = False

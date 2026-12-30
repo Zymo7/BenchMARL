@@ -21,6 +21,26 @@ from benchmarl.algorithms.common import Algorithm, AlgorithmConfig
 from benchmarl.models.common import ModelConfig
 
 
+class CensoredTanhNormal(TanhNormal):
+    """Score SafeTanh's clipped endpoints by tail mass for unit-range actions."""
+
+    def log_prob(self, value):
+        if self.non_trivial_min or self.non_trivial_max or len(self.event_shape) != 1:
+            raise ValueError("Expected a vector of actions in [-1, 1]")
+        edge = value.new_tensor(1 - torch.finfo(value.dtype).resolution)
+        saturated = value.abs() >= edge
+        if not saturated.any():
+            return super().log_prob(value)
+        # Values beyond atanh(edge) all produce the same observed action.
+        # Integrate the corresponding normal tail instead of inverting it.
+        transform = self.transforms[0]
+        x = transform.inv(value)
+        density = self.root_dist.log_prob(x) - transform.log_abs_det_jacobian(x, value)
+        z = (value.sign() * self.loc - edge.atanh()) / self.scale
+        tail = torch.special.log_ndtr(torch.where(saturated, z, 0.0))
+        return torch.where(saturated, tail, density).sum(-1)
+
+
 class _SmoothActionPPOLoss(ClipPPOLoss):
     """Penalize changes in deterministic actions on recurrent PPO batches."""
 
@@ -93,9 +113,11 @@ class Ippo(Algorithm):
         action_smoothness_coef: float = 0.0,
         action_smoothness_warmup_frames: int = 0,
         action_smoothness_ramp_frames: int = 0,
-        **kwargs
+        censor_tanh: bool = False,
+        **kwargs,
     ):
         super().__init__(**kwargs)
+        self.censor_tanh = censor_tanh
 
         self.share_param_critic = share_param_critic
         self.clip_epsilon = clip_epsilon
@@ -128,7 +150,9 @@ class Ippo(Algorithm):
         loss_class = ClipPPOLoss
         if self.action_smoothness_coef:
             if not (continuous and self.use_tanh_normal and self.model_config.is_rnn):
-                raise ValueError("Action smoothness requires a recurrent TanhNormal actor.")
+                raise ValueError(
+                    "Action smoothness requires a recurrent TanhNormal actor."
+                )
             loss_class = _SmoothActionPPOLoss
         loss_module = loss_class(
             actor=policy_for_loss,
@@ -209,7 +233,9 @@ class Ippo(Algorithm):
                 in_keys=[(group, "loc"), (group, "scale")],
                 out_keys=[(group, "action")],
                 distribution_class=(
-                    IndependentNormal if not self.use_tanh_normal else TanhNormal
+                    IndependentNormal
+                    if not self.use_tanh_normal
+                    else (CensoredTanhNormal if self.censor_tanh else TanhNormal)
                 ),
                 distribution_kwargs=(
                     {
@@ -373,6 +399,7 @@ class IppoConfig(AlgorithmConfig):
     action_smoothness_coef: float = 0.0
     action_smoothness_warmup_frames: int = 0
     action_smoothness_ramp_frames: int = 0
+    censor_tanh: bool = False
 
     @staticmethod
     def associated_class() -> Type[Algorithm]:
